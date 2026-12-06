@@ -7,7 +7,7 @@ name = "langgraph-multiagent-failures"
 version = "0.1.0"
 description = "LangGraph planner -> 3 parallel workers -> judge, showing what happens when one agent fails"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = [
     "langgraph>=1.2,<2",

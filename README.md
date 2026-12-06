@@ -172,5 +172,5 @@ tests/test_scenarios.py
 - The outputs above come from the offline stub. The Claude backend has been checked for wiring
   only (request shape accepted by the SDK; a 401 maps to `PermanentAgentError`), not run end to
   end with a real key.
-- Pinned and tested with: Python 3.13, langgraph 1.2.25, langgraph-checkpoint 4.3.2,
+- Tested with: Python 3.12 / 3.13, langgraph 1.2.25, langgraph-checkpoint 4.3.2,
   anthropic 2.17.0.
