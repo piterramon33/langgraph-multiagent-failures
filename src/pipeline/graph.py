@@ -1,0 +1,46 @@
+"""Wiring: planner -> 3 parallel workers -> judge -> (fallback worker -> judge)* -> END."""
+
+from __future__ import annotations
+
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import RetryPolicy
+
+from .agents import Deps, make_nodes
+from .faults import TransientAgentError
+from .state import PipelineState
+
+
+def build_graph(deps: Deps, checkpointer=None):
+    planner, fan_out, run_worker, judge, route_after_judge = make_nodes(deps)
+    res = deps.resilience
+
+    retry = None
+    if res.retry:
+        retry = RetryPolicy(
+            max_attempts=res.max_attempts,
+            initial_interval=0.05,
+            backoff_factor=2.0,
+            jitter=False,  # deterministic demo output
+            # Explicit on purpose: the default retry_on skips RuntimeError, ValueError, OSError...
+            retry_on=TransientAgentError,
+        )
+
+    g = StateGraph(PipelineState)
+    g.add_node("planner", planner)
+    g.add_node("worker", run_worker, retry_policy=retry)
+    g.add_node("fallback_worker", run_worker, retry_policy=retry)
+    g.add_node("judge", judge)
+
+    g.add_edge(START, "planner")
+    g.add_conditional_edges("planner", fan_out, ["worker"])  # fan-out via Send
+    g.add_edge("worker", "judge")  # fan-in: judge runs once, after every worker branch
+    g.add_conditional_edges("judge", route_after_judge, ["fallback_worker", END])
+    g.add_edge("fallback_worker", "judge")
+
+    if checkpointer is None:
+        # Register our Pydantic type so the checkpoint serializer may restore it on resume.
+        serde = JsonPlusSerializer(allowed_msgpack_modules=[("pipeline.state", "SubTask")])
+        checkpointer = InMemorySaver(serde=serde)
+    return g.compile(checkpointer=checkpointer)

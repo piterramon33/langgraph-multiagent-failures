@@ -1,0 +1,180 @@
+"""LLM backends.
+
+* ``StubLLM``   - deterministic, offline, no API key. Default; used by tests and CI.
+* ``ClaudeLLM`` - real Claude calls via the official Anthropic SDK (structured outputs).
+
+Both expose the same three methods, so the graph never knows which one it is talking to.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from typing import Optional, Protocol
+
+from .faults import PermanentAgentError, TransientAgentError
+from .state import JudgeReport, Plan, ResultScore, SubTask, WorkerResult
+
+
+class LLM(Protocol):
+    name: str
+
+    def plan(self, task: str) -> Plan: ...
+
+    def work(self, task: str, subtask: SubTask, feedback: Optional[str]) -> str: ...
+
+    def judge(self, task: str, subtasks: list[SubTask], results: list[WorkerResult]) -> JudgeReport: ...
+
+
+# ---------------------------------------------------------------------------
+# Offline stub
+# ---------------------------------------------------------------------------
+
+JUNK_MARKERS = ("lorem ipsum", "as an ai", "i cannot help")
+
+
+class StubLLM:
+    """Deterministic stand-in for a model. ``latency`` makes parallelism visible."""
+
+    name = "stub"
+
+    def __init__(self, latency: float = 0.5):
+        self.latency = latency
+
+    def plan(self, task: str) -> Plan:
+        time.sleep(self.latency / 4)
+        return Plan(
+            subtasks=[
+                SubTask(id="landscape", title="Landscape research",
+                        instructions=f"Map the current landscape for: {task}. Name key players and trends."),
+                SubTask(id="risks", title="Risk analysis",
+                        instructions=f"List the main risks and failure modes for: {task}, with mitigations."),
+                SubTask(id="plan", title="Action plan",
+                        instructions=f"Propose a concrete 30/60/90-day plan for: {task}."),
+            ]
+        )
+
+    def work(self, task: str, subtask: SubTask, feedback: Optional[str]) -> str:
+        time.sleep(self.latency)
+        redo = " (revised after judge feedback)" if feedback else ""
+        return (
+            f"{subtask.title}{redo}: for '{task}', the three most important findings are "
+            f"(1) scope the problem before buying tools, (2) measure a baseline so impact is provable, "
+            f"and (3) start with one workflow and expand once it is stable. "
+            f"Each point is backed by the instructions: {subtask.instructions}"
+        )
+
+    def judge(self, task: str, subtasks: list[SubTask], results: list[WorkerResult]) -> JudgeReport:
+        time.sleep(self.latency / 4)
+        scores = []
+        for r in results:
+            text = r["output"].lower()
+            if len(text) < 80 or any(m in text for m in JUNK_MARKERS):
+                scores.append(ResultScore(subtask_id=r["subtask_id"], score=2,
+                                          issues="Off-topic or non-answer; does not address the subtask."))
+            else:
+                scores.append(ResultScore(subtask_id=r["subtask_id"], score=8, issues=""))
+        return JudgeReport(scores=scores, summary=f"Scored {len(scores)} result(s).")
+
+
+# ---------------------------------------------------------------------------
+# Real Claude backend
+# ---------------------------------------------------------------------------
+
+
+class ClaudeLLM:
+    """Claude via the Anthropic SDK.
+
+    SDK-level retries are disabled (``max_retries=0``) on purpose: in this demo the *graph*
+    owns retries (LangGraph ``RetryPolicy``), so you can see them happen. SDK errors are
+    translated into the demo's failure taxonomy so the graph knows which ones to retry.
+    """
+
+    name = "claude"
+
+    def __init__(self, model: Optional[str] = None):
+        import anthropic  # lazy: the stub path must work without network or credentials
+
+        self._anthropic = anthropic
+        self.client = anthropic.Anthropic(max_retries=0)
+        self.model = model or os.environ.get("PIPELINE_MODEL", "claude-opus-5-5")
+
+    # -- helpers ------------------------------------------------------------
+
+    def _call(self, fn, **kwargs):
+        a = self._anthropic
+        try:
+            response = fn(
+                model=self.model,
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",  # server-side fallback model if a request is refused
+                **kwargs,
+            )
+        except (a.RateLimitError, a.InternalServerError, a.APITimeoutError, a.APIConnectionError) as e:
+            raise TransientAgentError(f"{type(e).__name__}: {e}") from e
+        except a.APIStatusError as e:  # 400/401/403/404 ... retrying will not help
+            raise PermanentAgentError(f"{type(e).__name__}: {e}") from e
+        if response.stop_reason == "refusal":
+            raise PermanentAgentError("model refused the request")
+        return response
+
+    def _parse(self, schema, system: str, prompt: str, effort: str):
+        response = self._call(
+            self.client.beta.messages.parse,
+            max_tokens=16000,
+            system=system,
+            messages=[{"role": "user", "content": prompt}],
+            output_format=schema,
+            output_config={"effort": effort},
+        )
+        if response.parsed_output is None:
+            raise PermanentAgentError("structured output missing from response")
+        return response.parsed_output
+
+    # -- agent roles --------------------------------------------------------
+
+    def plan(self, task: str) -> Plan:
+        plan = self._parse(
+            Plan,
+            system="You are a planner. Split the task into exactly three independent subtasks "
+                   "that three specialists can work on in parallel without talking to each other.",
+            prompt=f"Task: {task}",
+            effort="low",
+        )
+        if len(plan.subtasks) != 3:
+            raise PermanentAgentError(f"planner returned {len(plan.subtasks)} subtasks, expected 3")
+        return plan
+
+    def work(self, task: str, subtask: SubTask, feedback: Optional[str]) -> str:
+        prompt = f"Overall task: {task}\n\nYour subtask: {subtask.title}\n{subtask.instructions}"
+        if feedback:
+            prompt += f"\n\nA previous attempt was rejected. Feedback to address:\n{feedback}"
+        response = self._call(
+            self.client.beta.messages.create,
+            max_tokens=4000,
+            system="You are a specialist worker. Answer only your subtask, in under 200 words.",
+            messages=[{"role": "user", "content": prompt}],
+            output_config={"effort": "low"},
+        )
+        return "".join(b.text for b in response.content if b.type == "text").strip()
+
+    def judge(self, task: str, subtasks: list[SubTask], results: list[WorkerResult]) -> JudgeReport:
+        by_id = {s.id: s for s in subtasks}
+        blocks = "\n\n".join(
+            f"<result subtask_id=\"{r['subtask_id']}\" title=\"{by_id[r['subtask_id']].title}\">\n"
+            f"{r['output']}\n</result>"
+            for r in results
+        )
+        return self._parse(
+            JudgeReport,
+            system="You are a strict reviewer. Score each result 0-10 for how well it answers its "
+                   "subtask. Below 6 means it must be redone. List concrete issues.",
+            prompt=f"Overall task: {task}\n\n{blocks}",
+            effort="medium",
+        )
+
+
+def make_llm(kind: str = "auto", latency: float = 0.5) -> LLM:
+    if kind == "claude" or (kind == "auto" and os.environ.get("ANTHROPIC_API_KEY")):
+        return ClaudeLLM()
+    return StubLLM(latency=latency)

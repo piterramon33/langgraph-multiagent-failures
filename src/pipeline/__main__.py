@@ -1,0 +1,73 @@
+"""CLI: python -m pipeline --scenario all"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from .llm import make_llm
+from .scenarios import DEFAULT_TASK, SCENARIOS, Outcome, run_scenario
+
+
+def show(console: Console, out: Outcome, show_report: bool) -> None:
+    sc = out.scenario
+    calls = ", ".join(f"{k}={v}" for k, v in sorted(out.calls.items())) or "-"
+    console.print(f"\n[bold]calls per agent:[/bold] {calls}   [bold]wall time:[/bold] {out.elapsed:.2f}s")
+    if out.crashed:
+        console.print(f"[red]crashed on first run:[/red] {out.crash_error}")
+    v = (out.state or {}).get("verdict")
+    if v:
+        color = {"approve": "green", "approve_degraded": "yellow", "reject": "red"}.get(v["decision"], "white")
+        console.print(f"[bold]final verdict:[/bold] [{color}]{v['decision'].upper()}[/{color}] "
+                      f"after {v['round']} judge round(s); scores={v['scores']}")
+    console.print(f"[bold]lesson:[/bold] {sc.lesson}")
+    if show_report and out.state and out.state.get("final_report"):
+        console.print(Panel(out.state["final_report"], title="final report", expand=False))
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="python -m pipeline",
+                                description="Planner -> 3 parallel workers -> judge, with failure scenarios.")
+    p.add_argument("--scenario", default="all", choices=["all", *SCENARIOS])
+    p.add_argument("--llm", default="auto", choices=["auto", "stub", "claude"],
+                   help="auto = Claude if ANTHROPIC_API_KEY is set, otherwise the offline stub")
+    p.add_argument("--task", default=DEFAULT_TASK)
+    p.add_argument("--latency", type=float, default=0.5, help="stub worker latency in seconds")
+    p.add_argument("--report", action="store_true", help="print the final report of each run")
+    args = p.parse_args(argv)
+
+    # Plain ASCII-safe output even on legacy Windows consoles.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    console = Console()
+    llm = make_llm(args.llm, latency=args.latency)
+    console.print(f"[dim]LLM backend: {llm.name}[/dim]")
+
+    keys = list(SCENARIOS) if args.scenario == "all" else [args.scenario]
+    outcomes = []
+    for i, key in enumerate(keys, 1):
+        sc = SCENARIOS[key]
+        console.rule(f"[bold]{i}/{len(keys)}  {sc.title}[/bold]  ({key})")
+        console.print(f"[italic]{sc.story}[/italic]\n")
+        out = run_scenario(sc, llm, task=args.task, console=console)
+        show(console, out, args.report)
+        outcomes.append(out)
+
+    if len(outcomes) > 1:
+        t = Table(title="Summary: what happens when one agent fails")
+        for col in ("scenario", "crashed?", "final verdict", "calls per agent", "time"):
+            t.add_column(col)
+        for o in outcomes:
+            t.add_row(o.scenario.key, "yes -> resumed" if o.crashed else "no", o.decision or "-",
+                      ", ".join(f"{k}={v}" for k, v in sorted(o.calls.items())), f"{o.elapsed:.2f}s")
+        console.print()
+        console.print(t)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

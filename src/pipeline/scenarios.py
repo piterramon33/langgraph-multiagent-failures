@@ -1,0 +1,146 @@
+"""Seven failure scenarios, each a different answer to "what happens when one agent fails?"."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from dataclasses import dataclass, field, replace
+from typing import Optional
+
+from rich.console import Console
+
+from .agents import Deps, Resilience
+from .faults import Fault, FaultInjector
+from .graph import build_graph
+from .llm import LLM
+from .trace import Event, Tracer
+
+DEFAULT_TASK = "Adopt AI agents in a 50-person logistics company"
+
+NAIVE = Resilience(retry=False, isolate=False, recover=False)
+
+
+@dataclass
+class Scenario:
+    key: str
+    title: str
+    story: str
+    lesson: str
+    faults: dict[str, Fault] = field(default_factory=dict)
+    resilience: Resilience = field(default_factory=Resilience)
+    fix_and_resume: Optional[str] = None  # agent to "repair" before resuming a crashed run
+    expect: str = "approve"
+
+
+SCENARIOS: dict[str, Scenario] = {s.key: s for s in [
+    Scenario(
+        key="happy",
+        title="Happy path",
+        story="No faults. Three workers run in parallel, the judge approves.",
+        lesson="Wall time of the worker phase ~= the slowest worker, not the sum.",
+    ),
+    Scenario(
+        key="transient",
+        title="Transient failure -> RetryPolicy",
+        story="worker-2 hits a simulated HTTP 429 twice, then succeeds on attempt 3.",
+        lesson="RetryPolicy re-runs only the failing branch; worker-1 and worker-3 run exactly once.",
+        faults={"worker-2": Fault("transient", times=2)},
+    ),
+    Scenario(
+        key="crash",
+        title="Unhandled crash -> checkpoint -> resume",
+        story="worker-2's tool backend is down and nothing catches the error (naive graph).",
+        lesson="The superstep is transactional: invoke() raises and the judge never runs. "
+               "The checkpointer kept worker-1/worker-3's writes, so after the fix a resume "
+               "re-runs ONLY worker-2.",
+        faults={"worker-2": Fault("permanent")},
+        resilience=NAIVE,
+        fix_and_resume="worker-2",
+    ),
+    Scenario(
+        key="recover",
+        title="Permanent failure -> isolation -> fallback worker",
+        story="Same broken worker-2, but the node catches the error and returns a failure record.",
+        lesson="The run keeps going; the judge spots the gap and re-dispatches that one subtask "
+               "to a fallback worker. Final answer is complete.",
+        faults={"worker-2": Fault("permanent")},
+    ),
+    Scenario(
+        key="bad_output",
+        title="Silent failure -> judge catches bad output",
+        story="worker-3 'succeeds' but returns an off-topic non-answer. Nothing raises.",
+        lesson="Retries and try/except can't see this. Only the judge's quality gate catches it "
+               "and sends the subtask back with feedback.",
+        faults={"worker-3": Fault("bad_output")},
+    ),
+    Scenario(
+        key="degraded",
+        title="Fallback also fails -> degraded answer",
+        story="worker-2 fails and the fallback worker fails too.",
+        lesson="The judge accepts 2/3 and names the missing section explicitly instead of "
+               "pretending the answer is complete.",
+        faults={"worker-2": Fault("permanent"), "fallback-worker": Fault("permanent")},
+        expect="approve_degraded",
+    ),
+    Scenario(
+        key="reject",
+        title="Too many failures -> reject",
+        story="worker-1 and worker-2 fail, and so does every fallback attempt.",
+        lesson="Below the minimum of 2 usable results the judge rejects instead of shipping a stub.",
+        faults={"worker-1": Fault("permanent"), "worker-2": Fault("permanent"),
+                "fallback-worker": Fault("permanent")},
+        expect="reject",
+    ),
+]}
+
+
+@dataclass
+class Outcome:
+    scenario: Scenario
+    state: Optional[dict]
+    calls: dict[str, int]
+    elapsed: float
+    events: list[Event]
+    crashed: bool = False
+    crash_error: Optional[str] = None
+    tasks_at_crash: list[tuple[str, str]] = field(default_factory=list)  # (task name, status)
+
+    @property
+    def decision(self) -> Optional[str]:
+        return (self.state or {}).get("verdict", {}).get("decision")
+
+
+def run_scenario(sc: Scenario, llm: LLM, task: str = DEFAULT_TASK,
+                 console: Optional[Console] = None, quiet: bool = False) -> Outcome:
+    faults = FaultInjector(faults={k: replace(v) for k, v in sc.faults.items()})  # fresh copy
+    tracer = Tracer(console=console, quiet=quiet)
+    graph = build_graph(Deps(llm=llm, faults=faults, trace=tracer, resilience=sc.resilience))
+    config = {"configurable": {"thread_id": f"{sc.key}-{uuid.uuid4().hex[:8]}"}}
+
+    crashed, crash_error, tasks_at_crash = False, None, []
+    t0 = time.perf_counter()
+    tracer.reset_clock()
+    try:
+        state = graph.invoke({"task": task}, config)
+    except Exception as e:
+        crashed, crash_error = True, f"{type(e).__name__}: {e}"
+        tracer("runtime", f"graph.invoke() raised {crash_error}")
+        snap = graph.get_state(config)
+        for t in snap.tasks:
+            # Send tasks have path ("__pregel_push", index, ...); index i is worker-(i+1).
+            label = t.name
+            if t.name == "worker" and t.path and t.path[0] == "__pregel_push":
+                label = f"worker[worker-{t.path[1] + 1}]"
+            status = "FAILED" if t.error else ("done, writes saved" if t.result is not None else "pending")
+            tasks_at_crash.append((label, status))
+        tracer("runtime", "checkpoint after crash: " + "; ".join(f"{n}: {s}" for n, s in tasks_at_crash))
+        tracer("runtime", f"judge ran? {'verdict' in snap.values}. next={snap.next}")
+        if sc.fix_and_resume is None:
+            return Outcome(sc, None, dict(faults.calls), time.perf_counter() - t0, tracer.events,
+                           crashed, crash_error, tasks_at_crash)
+        faults.clear(sc.fix_and_resume)
+        tracer("operator", f"backend for {sc.fix_and_resume} fixed -> graph.invoke(None, same thread) to resume")
+        state = graph.invoke(None, config)
+
+    return Outcome(sc, state, dict(faults.calls), time.perf_counter() - t0, tracer.events,
+                   crashed, crash_error, tasks_at_crash)
