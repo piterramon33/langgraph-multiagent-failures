@@ -125,6 +125,66 @@ reject      no              reject            fallback-worker=2, worker-1=1, wor
 
 The call counts are the proof: retries and resumes touch only the agent that failed.
 
+### Real output: Claude (`claude-opus-5-5`) on the recover scenario
+
+`python -m pipeline --llm claude --scenario recover`. Every agent is a real model call; only
+worker-2's failure is injected. Claude wrote its own plan, and the fallback worker's section
+scraped through the judge's bar at 6/10:
+
+```
+  0.22s  planner          planning task: 'Adopt AI agents in a 50-person logistics company'
+ 12.88s  planner          subtasks -> use_case_assessment, technology_vendor_plan, people_change_rollout
+ 12.89s  worker-1         start 'use_case_assessment' (attempt 1)
+ 12.91s  worker-2         start 'technology_vendor_plan' (attempt 1)
+ 12.91s  worker-2         FAIL (permanent) worker-2: search tool backend unavailable (simulated) -> isolated, returning a failure record
+ 12.91s  worker-3         start 'people_change_rollout' (attempt 1)
+ 20.11s  worker-1         done 'use_case_assessment' (1499 chars)
+ 21.43s  worker-3         done 'people_change_rollout' (1963 chars)
+ 21.44s  judge            round 1: 2/3 usable results; failed: ['technology_vendor_plan']
+ 36.19s  judge            verdict: REVISE - Sending ['technology_vendor_plan'] to the fallback worker (round 2).
+ 36.20s  fallback-worker  start 'technology_vendor_plan' (attempt 1)
+ 43.12s  fallback-worker  done 'technology_vendor_plan' (1378 chars)
+ 43.12s  judge            round 2: 3/3 usable results
+ 58.49s  judge            verdict: APPROVE - All subtasks passed review.
+
+calls per agent: fallback-worker=1, worker-1=1, worker-2=1, worker-3=1   wall time: 58.50s
+final verdict: APPROVE after 2 judge round(s); scores={'use_case_assessment': 7, 'technology_vendor_plan': 6, 'people_change_rollout': 7}
+```
+
+### Real output: Claude on all seven scenarios
+
+`python -m pipeline --llm claude` produced the same verdicts as the stub. The difference is that
+the judge is now a real reviewer:
+
+```
+scenario    crashed?        final verdict     calls per agent                                         time
+happy       no              approve           fallback-worker=1, worker-1=1, worker-2=1, worker-3=1   69.31s
+transient   no              approve           worker-1=1, worker-2=3, worker-3=1                      34.85s
+crash       yes -> resumed  approve           worker-1=1, worker-2=2, worker-3=1                      47.26s
+recover     no              approve           fallback-worker=1, worker-1=1, worker-2=1, worker-3=1   55.26s
+bad_output  no              approve           fallback-worker=1, worker-1=1, worker-2=1, worker-3=1   57.74s
+degraded    no              approve_degraded  fallback-worker=1, worker-1=1, worker-2=1, worker-3=1   47.89s
+reject      no              reject            fallback-worker=2, worker-1=1, worker-2=1, worker-3=1   41.48s
+```
+
+**The happy path found a failure nobody injected.** No fault was configured, yet the
+`fallback-worker` ran. Claude's judge rejected worker-3's genuine output:
+
+```
+ 25.57s  judge            round 1: 3/3 usable results
+ 41.14s  judge            'change_mgmt_rollout' scored 5/10 -> The roadmap uses unfilled placeholders
+                          ([Use Case A/B], [Tool X]) instead of the use cases and tools already chosen ...
+                          KPIs are not aligned with the pilot KPIs in the use-case section.
+ 41.15s  judge            verdict: REVISE - Sending ['change_mgmt_rollout'] to the fallback worker (round 2).
+ 50.29s  fallback-worker  done 'change_mgmt_rollout' (1836 chars)
+ 69.31s  judge            verdict: APPROVE - All subtasks passed review.
+```
+
+That is scenario 5 (silent bad output) happening for real. The workers can't see each other's
+output while they run in parallel, so one of them wrote a generic template. Nothing raised; only
+the judge caught it. In `bad_output`, the judge scored the injected junk 0/10 ("a refusal plus
+lorem ipsum placeholder text").
+
 ## What to take away
 
 1. **Parallel branches share a fate by default.** LangGraph supersteps are transactional: if one
@@ -169,8 +229,9 @@ tests/test_scenarios.py
 - If a transient error is still failing after `max_attempts`, `RetryPolicy` re-raises it and you
   are back in scenario 3. Combine retries with a checkpointer, or convert the final failure into
   a failure record.
-- The outputs above come from the offline stub. The Claude backend has been checked for wiring
-  only (request shape accepted by the SDK; a 401 maps to `PermanentAgentError`), not run end to
-  end with a real key.
+- With Claude, each scenario takes roughly 30-90 s and a handful of model calls; the judge is the
+  slowest step. With the stub, all seven run in about 10 s.
+- On Windows, clone to a short path (e.g. `C:\code\...`). Deep folders can exceed the 260-char
+  path limit when pip unpacks native packages.
 - Tested with: Python 3.12 / 3.13, langgraph 1.2.25, langgraph-checkpoint 4.3.2,
   anthropic 2.17.0.
