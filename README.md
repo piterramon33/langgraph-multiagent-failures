@@ -181,8 +181,8 @@ final verdict: APPROVE after 2 judge round(s); scores={'use_case_assessment': 7,
 ### Real output: Claude on the first seven scenarios
 
 `python -m pipeline --llm claude` produced the same verdicts as the stub. The difference is that
-the judge is now a real reviewer. (This run predates scenarios 8-10, and the call counts didn't
-yet include the planner and judge; scenarios 8-10 have only been run on the stub so far.)
+the judge is now a real reviewer. (This run predates scenarios 8-10, so its call counts don't yet
+include the planner and judge. Scenarios 8-10 on Claude are in the next section.)
 
 ```
 scenario    crashed?        final verdict     calls per agent                                         time
@@ -212,6 +212,36 @@ That is scenario 5 (silent bad output) happening for real. The workers can't see
 output while they run in parallel, so one of them wrote a generic template. Nothing raised; only
 the judge caught it. In `bad_output`, the judge scored the injected junk 0/10 ("a refusal plus
 lorem ipsum placeholder text").
+
+### Real output: Claude on scenarios 8-10
+
+```
+scenario           final verdict       scores (by subtask)   calls per agent                                                            time
+retries_exhausted  approve             8 / 7 / 8             planner=1, worker-1=1, worker-2=3, worker-3=1, fallback-worker=1, judge=2  57.06s
+planner_down       approve             7 / 7 / 7             planner=1, worker-1=1, worker-2=1, worker-3=1, judge=1                     24.71s
+judge_down         approve_unreviewed  6 / 6 / 6             planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=1, judge=2  33.92s
+```
+
+Two things are only visible with a real model:
+
+- **The template plan was good enough.** With the planner down, Claude's workers still produced
+  sections the real judge scored 7/10, and the run was the fastest of all (no 14 s planning
+  call). A cheap fallback doesn't have to be a bad one.
+- **Rule-based scores are flat.** In `judge_down`, every section that passed the checks got
+  exactly 6/10, the rules' pass score. They can tell "missing or junk" from "present", nothing
+  more. That's why the verdict says `APPROVE_UNREVIEWED`:
+
+```
+ 25.28s  judge            round 1: 3/3 usable results
+ 25.33s  judge            FAIL (permanent) judge: model API unavailable (simulated) -> falling back to rule-based checks; the verdict will be marked UNREVIEWED
+ 25.33s  judge            'people_and_rollout' scored 2/10 -> Off-topic or non-answer; does not address the subtask.
+ 25.38s  judge            verdict: REVISE - Sending ['people_and_rollout'] to the fallback worker (round 2).
+ 25.43s  fallback-worker  start 'people_and_rollout' (attempt 1)
+ 33.92s  fallback-worker  done 'people_and_rollout' (2018 chars)
+ 33.92s  judge            round 2: 3/3 usable results
+ 33.92s  judge            FAIL (permanent) judge: model API unavailable (simulated) -> falling back to rule-based checks; the verdict will be marked UNREVIEWED
+ 33.92s  judge            verdict: APPROVE_UNREVIEWED - All subtasks passed automatic checks, but the LLM judge was down: quality was NOT reviewed.
+```
 
 ## What to take away
 
