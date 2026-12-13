@@ -28,10 +28,10 @@ def build_graph(deps: Deps, checkpointer=None):
         )
 
     g = StateGraph(PipelineState)
-    g.add_node("planner", planner)
+    g.add_node("planner", planner, retry_policy=retry)
     g.add_node("worker", run_worker, retry_policy=retry)
     g.add_node("fallback_worker", run_worker, retry_policy=retry)
-    g.add_node("judge", judge)
+    g.add_node("judge", judge, retry_policy=retry)
 
     g.add_edge(START, "planner")
     g.add_conditional_edges("planner", fan_out, ["worker"])  # fan-out via Send

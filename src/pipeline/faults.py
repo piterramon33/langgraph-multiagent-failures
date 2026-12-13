@@ -65,7 +65,8 @@ class FaultInjector:
         if kind == "transient":
             raise TransientAgentError(f"{agent}: HTTP 429 rate limited (simulated, attempt {attempt})")
         if kind == "permanent":
-            raise PermanentAgentError(f"{agent}: search tool backend unavailable (simulated)")
+            what = "model API unavailable" if agent in ("planner", "judge") else "search tool backend unavailable"
+            raise PermanentAgentError(f"{agent}: {what} (simulated)")
 
     def clear(self, agent: str) -> None:
         """Turn a fault off, e.g. 'the operator fixed the backend' before a resume."""

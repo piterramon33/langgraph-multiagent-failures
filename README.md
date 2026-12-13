@@ -1,26 +1,29 @@
 # LangGraph multi-agent pipeline: what happens when one agent fails?
 
 A **planner** splits a task into three subtasks, **three workers** run them **in parallel**, and a
-**judge** reviews the output. The point of the repo is not the happy path. It runs seven
-scenarios that break one agent in different ways and shows, with timestamps and call counts,
-what LangGraph does in each case and which defense fixes it.
+**judge** reviews the output. The point of the repo is not the happy path. It runs ten
+scenarios that break one agent in different ways (a worker, the planner or the judge) and
+shows, with timestamps and call counts, what LangGraph does in each case and which defense
+fixes it.
 
 ```
             +-----------+
- START ---> |  planner  |
+ START ---> |  planner  |   down? -> built-in template plan
             +-----------+
                   | Send x3  (fan-out, same superstep = parallel)
      +------------+------------+
      v            v            v
- [worker-1]   [worker-2]   [worker-3]      RetryPolicy on transient errors
+ [worker-1]   [worker-2]   [worker-3]      down? -> failure record
      +------------+------------+
                   v  (fan-in: judge runs once, after all branches)
             +-----------+    revise: Send(failed / low-score subtasks)
             |   judge   | ------------------------------+
-            +-----------+                               v
-              |  approve / approve_degraded /    [fallback_worker]
-              v  reject                                 |
-             END  <--------------- judge <--------------+
+            +-----------+   down? -> rule-based checks  v
+              |                                  [fallback_worker]
+              v  approve / approve_unreviewed /         |
+             END  approve_degraded / reject  <-- judge <+
+
+ Every node: RetryPolicy for transient errors; once retries run out, the same fallback.
 ```
 
 The compiled graph, as LangGraph draws it (`graph.get_graph().draw_mermaid()`). Dashed edges
@@ -53,8 +56,8 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
 pip install -e ".[dev]"
 
-python -m pipeline                          # all 7 scenarios, offline stub LLM
-python -m pipeline --scenario crash         # just one
+python -m pipeline                          # all 10 scenarios, offline stub LLM
+python -m pipeline --scenario judge_down    # just one
 python -m pipeline --scenario degraded --report   # also print the final report
 pytest                                      # behavior tests for every scenario
 ```
@@ -72,7 +75,7 @@ structured outputs (`messages.parse` + Pydantic) for the plan and the judge's sc
 `claude-opus-5-5` by default (`PIPELINE_MODEL` overrides it). Failures are still *injected* by
 the fault injector, so the scenarios behave the same with either backend.
 
-## The seven scenarios
+## The ten scenarios
 
 | # | Scenario | What breaks | What LangGraph does | Defense shown | Final verdict |
 |---|----------|-------------|---------------------|---------------|---------------|
@@ -83,6 +86,9 @@ the fault injector, so the scenarios behave the same with either backend.
 | 5 | `bad_output` | worker-3 returns a non-answer, nothing raises | nothing - the graph thinks it worked | judge's quality gate sends it back with feedback | approve |
 | 6 | `degraded` | worker-2 **and** the fallback fail | - | judge accepts 2/3 and names the gap | approve_degraded |
 | 7 | `reject` | 2 of 3 workers and the fallback fail | - | judge refuses to ship below the minimum | reject |
+| 8 | `retries_exhausted` | worker-2 is rate limited on *every* attempt | `RetryPolicy` gives up after 3 and would re-raise (= scenario 3) | the node counts its attempts and turns the last failure into a failure record; fallback worker covers it | approve |
+| 9 | `planner_down` | the planner's model call fails | nothing to degrade to: no plan, no work | built-in template plan; the report says the plan wasn't tailored | approve |
+| 10 | `judge_down` | the LLM judge fails every round (and worker-3 returns junk) | without a fallback, finished work is thrown away | rule-based checks still catch the junk and trigger the fallback worker, but the verdict is marked unreviewed | approve_unreviewed |
 
 ### Real output: the crash scenario
 
@@ -91,39 +97,60 @@ siblings are still running. They finish, but the superstep is discarded and `inv
 The checkpoint still holds their writes, so the resume runs worker-2 alone:
 
 ```
-  0.48s  planner          subtasks -> landscape, risks, plan
-  0.49s  worker-1         start 'landscape' (attempt 1)
-  0.59s  worker-2         start 'risks' (attempt 1)
-  0.59s  worker-2         CRASH worker-2: search tool backend unavailable (simulated) -> unhandled, the whole superstep aborts
-  0.59s  worker-3         start 'plan' (attempt 1)
-  1.04s  worker-1         done 'landscape' (416 chars)
-  1.12s  worker-3         done 'plan' (391 chars)
-  1.12s  runtime          graph.invoke() raised PermanentAgentError: worker-2: search tool backend unavailable (simulated)
-  1.12s  runtime          checkpoint after crash: worker[worker-1]: done, writes saved; worker[worker-2]: FAILED; worker[worker-3]: done, writes saved
-  1.13s  runtime          judge ran? False. next=('worker',)
-  1.13s  operator         backend for worker-2 fixed -> graph.invoke(None, same thread) to resume
-  1.13s  worker-2         start 'risks' (attempt 2)
-  1.67s  worker-2         done 'risks' (412 chars)
-  1.75s  judge            round 1: 3/3 usable results
-  1.92s  judge            verdict: APPROVE - All subtasks passed review.
+  0.16s  planner          subtasks (llm) -> landscape, risks, plan
+  0.16s  worker-1         start 'landscape' (attempt 1)
+  0.18s  worker-2         start 'risks' (attempt 1)
+  0.18s  worker-2         CRASH worker-2: search tool backend unavailable (simulated) -> unhandled, the whole superstep aborts
+  0.18s  worker-3         start 'plan' (attempt 1)
+  0.67s  worker-1         done 'landscape' (416 chars)
+  0.76s  worker-3         done 'plan' (391 chars)
+  0.76s  runtime          graph.invoke() raised PermanentAgentError: worker-2: search tool backend unavailable (simulated)
+  0.77s  runtime          checkpoint after crash: worker[worker-1]: done, writes saved; worker[worker-2]: FAILED; worker[worker-3]: done, writes saved
+  0.77s  runtime          judge ran? False. next=('worker',)
+  0.77s  operator         backend for worker-2 fixed -> graph.invoke(None, same thread) to resume
+  0.77s  worker-2         start 'risks' (attempt 2)
+  1.28s  worker-2         done 'risks' (412 chars)
+  1.31s  judge            round 1: 3/3 usable results
+  1.44s  judge            verdict: APPROVE - All subtasks passed review.
 
-calls per agent: worker-1=1, worker-2=2, worker-3=1   wall time: 2.02s
+calls per agent: planner=1, worker-1=1, worker-2=2, worker-3=1, judge=1   wall time: 1.47s
 ```
 
-### Real output: summary of all seven
+### Real output: the judge-down scenario
+
+The LLM judge is down for the whole run and worker-3 returns junk. Rule-based checks still catch
+the junk, but they can't judge quality, so the run ends `APPROVE_UNREVIEWED`, not `APPROVE`:
 
 ```
-scenario    crashed?        final verdict     calls per agent
-happy       no              approve           worker-1=1, worker-2=1, worker-3=1
-transient   no              approve           worker-1=1, worker-2=3, worker-3=1
-crash       yes -> resumed  approve           worker-1=1, worker-2=2, worker-3=1
-recover     no              approve           fallback-worker=1, worker-1=1, worker-2=1, worker-3=1
-bad_output  no              approve           fallback-worker=1, worker-1=1, worker-2=1, worker-3=1
-degraded    no              approve_degraded  fallback-worker=1, worker-1=1, worker-2=1, worker-3=1
-reject      no              reject            fallback-worker=2, worker-1=1, worker-2=1, worker-3=1
+  0.90s  judge            round 1: 3/3 usable results
+  0.90s  judge            FAIL (permanent) judge: model API unavailable (simulated) -> falling back to rule-based checks; the verdict will be marked UNREVIEWED
+  0.90s  judge            'plan' scored 2/10 -> Off-topic or non-answer; does not address the subtask.
+  0.90s  judge            verdict: REVISE - Sending ['plan'] to the fallback worker (round 2).
+  0.91s  fallback-worker  start 'plan' (attempt 1)
+  1.43s  fallback-worker  done 'plan' (422 chars)
+  1.43s  judge            round 2: 3/3 usable results
+  1.44s  judge            FAIL (permanent) judge: model API unavailable (simulated) -> falling back to rule-based checks; the verdict will be marked UNREVIEWED
+  1.44s  judge            verdict: APPROVE_UNREVIEWED - All subtasks passed automatic checks, but the LLM judge was down: quality was NOT reviewed.
 ```
 
-The call counts are the proof: retries and resumes touch only the agent that failed.
+### Real output: summary of all ten
+
+```
+scenario           crashed?        final verdict       calls per agent
+happy              no              approve             planner=1, worker-1=1, worker-2=1, worker-3=1, judge=1
+transient          no              approve             planner=1, worker-1=1, worker-2=3, worker-3=1, judge=1
+crash              yes -> resumed  approve             planner=1, worker-1=1, worker-2=2, worker-3=1, judge=1
+recover            no              approve             planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=1, judge=2
+bad_output         no              approve             planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=1, judge=2
+degraded           no              approve_degraded    planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=1, judge=2
+reject             no              reject              planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=2, judge=2
+retries_exhausted  no              approve             planner=1, worker-1=1, worker-2=3, worker-3=1, fallback-worker=1, judge=2
+planner_down       no              approve             planner=1, worker-1=1, worker-2=1, worker-3=1, judge=1
+judge_down         no              approve_unreviewed  planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=1, judge=2
+```
+
+The call counts are the proof: retries and resumes touch only the agent that failed. In `crash`,
+the resume re-ran worker-2 and nothing else, not even the planner.
 
 ### Real output: Claude (`claude-opus-5-5`) on the recover scenario
 
@@ -151,10 +178,11 @@ calls per agent: fallback-worker=1, worker-1=1, worker-2=1, worker-3=1   wall ti
 final verdict: APPROVE after 2 judge round(s); scores={'use_case_assessment': 7, 'technology_vendor_plan': 6, 'people_change_rollout': 7}
 ```
 
-### Real output: Claude on all seven scenarios
+### Real output: Claude on the first seven scenarios
 
 `python -m pipeline --llm claude` produced the same verdicts as the stub. The difference is that
-the judge is now a real reviewer:
+the judge is now a real reviewer. (This run predates scenarios 8-10, and the call counts didn't
+yet include the planner and judge; scenarios 8-10 have only been run on the stub so far.)
 
 ```
 scenario    crashed?        final verdict     calls per agent                                         time
@@ -205,6 +233,14 @@ lorem ipsum placeholder text").
    failure even if no error was recorded. When recovery is exhausted the judge either ships a
    clearly labelled partial answer or rejects, instead of pretending the output is complete
    (scenarios 6 and 7).
+5. **Every role needs a fallback, not just the workers.** The planner and judge are single points
+   of failure: one feeds everyone, the other gates everything. The planner falls back to a
+   template plan (scenario 9). The judge falls back to rule-based checks and *says so* in the
+   verdict (`approve_unreviewed`, scenario 10). A fallback that hides itself is worse than a
+   crash, because nobody downstream knows the quality bar was skipped.
+6. **Cap retries, then fall back.** `RetryPolicy` re-raises after its last attempt, which turns a
+   long rate-limit outage into a crash. Each node knows its attempt number and turns the final
+   transient failure into the same fallback a permanent error gets (scenario 8).
 
 ## Layout
 
@@ -212,10 +248,11 @@ lorem ipsum placeholder text").
 src/pipeline/
   state.py      graph state, Pydantic schemas, results reducer keyed by subtask id
   faults.py     failure taxonomy + thread-safe fault injector (also counts calls per agent)
-  llm.py        StubLLM (offline) and ClaudeLLM (Anthropic SDK, structured outputs)
-  agents.py     planner, worker, judge, routing; Resilience switches
-  graph.py      StateGraph wiring, Send fan-out, RetryPolicy, InMemorySaver
-  scenarios.py  the seven scenarios and the runner (crash -> inspect -> fix -> resume)
+  llm.py        StubLLM (offline), ClaudeLLM (Anthropic SDK, structured outputs), and the
+                model-free fallbacks: template_plan, rule_based_review
+  agents.py     planner, worker, judge, routing; one retry-then-fall-back rule; Resilience switches
+  graph.py      StateGraph wiring, Send fan-out, RetryPolicy on every node, InMemorySaver
+  scenarios.py  the ten scenarios and the runner (crash -> inspect -> fix -> resume)
   trace.py      timestamped event log
   __main__.py   CLI
 tests/test_scenarios.py
@@ -226,11 +263,10 @@ tests/test_scenarios.py
 - Retries live in one place on purpose: the Claude backend sets the SDK's `max_retries=0` so
   that LangGraph's `RetryPolicy` is the only retry layer and you can see each attempt. In
   production you might keep a small SDK retry budget as well.
-- If a transient error is still failing after `max_attempts`, `RetryPolicy` re-raises it and you
-  are back in scenario 3. Combine retries with a checkpointer, or convert the final failure into
-  a failure record.
+- The naive graph (`Resilience(retry=False, isolate=False, recover=False)`) is kept on purpose for
+  scenario 3. With it, a planner or judge failure crashes the run too; the tests cover both.
 - With Claude, each scenario takes roughly 30-90 s and a handful of model calls; the judge is the
-  slowest step. With the stub, all seven run in about 10 s.
+  slowest step. With the stub, all ten run in about 15 s.
 - On Windows, clone to a short path (e.g. `C:\code\...`). Deep folders can exceed the 260-char
   path limit when pip unpacks native packages.
 - Tested with: Python 3.12 / 3.13, langgraph 1.2.25, langgraph-checkpoint 4.3.2,

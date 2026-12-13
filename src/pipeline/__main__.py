@@ -13,15 +13,24 @@ from .llm import make_llm
 from .scenarios import DEFAULT_TASK, SCENARIOS, Outcome, run_scenario
 
 
+AGENT_ORDER = ["planner", "worker-1", "worker-2", "worker-3", "fallback-worker", "judge"]
+
+
+def fmt_calls(calls: dict[str, int]) -> str:
+    keys = sorted(calls, key=lambda k: AGENT_ORDER.index(k) if k in AGENT_ORDER else len(AGENT_ORDER))
+    return ", ".join(f"{k}={calls[k]}" for k in keys) or "-"
+
+
 def show(console: Console, out: Outcome, show_report: bool) -> None:
     sc = out.scenario
-    calls = ", ".join(f"{k}={v}" for k, v in sorted(out.calls.items())) or "-"
+    calls = fmt_calls(out.calls)
     console.print(f"\n[bold]calls per agent:[/bold] {calls}   [bold]wall time:[/bold] {out.elapsed:.2f}s")
     if out.crashed:
         console.print(f"[red]crashed on first run:[/red] {out.crash_error}")
     v = (out.state or {}).get("verdict")
     if v:
-        color = {"approve": "green", "approve_degraded": "yellow", "reject": "red"}.get(v["decision"], "white")
+        color = {"approve": "green", "approve_unreviewed": "yellow", "approve_degraded": "yellow",
+                 "reject": "red"}.get(v["decision"], "white")
         console.print(f"[bold]final verdict:[/bold] [{color}]{v['decision'].upper()}[/{color}] "
                       f"after {v['round']} judge round(s); scores={v['scores']}")
     console.print(f"[bold]lesson:[/bold] {sc.lesson}")
@@ -63,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
             t.add_column(col)
         for o in outcomes:
             t.add_row(o.scenario.key, "yes -> resumed" if o.crashed else "no", o.decision or "-",
-                      ", ".join(f"{k}={v}" for k, v in sorted(o.calls.items())), f"{o.elapsed:.2f}s")
+                      fmt_calls(o.calls), f"{o.elapsed:.2f}s")
         console.print()
         console.print(t)
     return 0

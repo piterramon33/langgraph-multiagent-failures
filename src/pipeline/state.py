@@ -51,7 +51,8 @@ class WorkerResult(TypedDict):
 
 
 class Verdict(TypedDict):
-    decision: Literal["approve", "revise", "approve_degraded", "reject"]
+    decision: Literal["approve", "approve_unreviewed", "revise", "approve_degraded", "reject"]
+    reviewed_by: Literal["llm", "rules"]  # "rules" = LLM judge was down, only automatic checks ran
     round: int
     scores: dict[str, int]
     missing: list[str]  # subtask ids with no usable result
@@ -75,6 +76,7 @@ def merge_results(left: list[WorkerResult], right: list[WorkerResult]) -> list[W
 class PipelineState(TypedDict, total=False):
     task: str
     subtasks: list[SubTask]
+    plan_source: Literal["llm", "template"]  # "template" = planner was down
     results: Annotated[list[WorkerResult], merge_results]
     verdict: Verdict
     round: int

@@ -1,4 +1,14 @@
-"""The four agent roles: planner, worker (x3, in parallel), fallback worker, judge."""
+"""The four agent roles: planner, worker (x3, in parallel), fallback worker, judge.
+
+Every role follows the same failure rules, so no single agent can take the run down:
+
+* transient error, retries left      -> re-raise; LangGraph's RetryPolicy re-runs that node only
+* transient error, retries exhausted -> treat like a permanent error (below)
+* permanent error                    -> fall back: failure record (worker), template plan
+                                        (planner), rule-based checks (judge)
+
+With ``Resilience.isolate=False`` (the naive graph) every error propagates instead.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +19,7 @@ from langgraph.graph import END
 from langgraph.types import Send
 
 from .faults import FaultInjector, TransientAgentError
-from .llm import LLM
+from .llm import LLM, rule_based_review, template_plan
 from .state import PipelineState, SubTask, Verdict, WorkerInput, WorkerResult
 from .trace import Tracer
 
@@ -22,8 +32,8 @@ BAD_OUTPUT = "As an AI, I cannot help with that. Lorem ipsum dolor sit amet."
 class Resilience:
     """Which defenses are switched on. The scenarios flip these to compare architectures."""
 
-    retry: bool = True  # LangGraph RetryPolicy on worker nodes (transient errors)
-    isolate: bool = True  # catch non-transient worker errors and return a failure record
+    retry: bool = True  # LangGraph RetryPolicy on every node (transient errors)
+    isolate: bool = True  # catch errors inside the node and fall back instead of crashing
     recover: bool = True  # judge may send failed / low-quality subtasks to a fallback worker
     max_attempts: int = 3  # RetryPolicy attempts, including the first
     max_rounds: int = 2  # judge rounds (1 = no recovery round)
@@ -42,12 +52,44 @@ class Deps:
 def make_nodes(d: Deps):
     llm, faults, trace, res = d.llm, d.faults, d.trace, d.resilience
 
+    def retry_or_fall_back(agent: str, err: TransientAgentError, attempt: int) -> bool:
+        """For a transient error: True = re-raise (RetryPolicy retries, or the run crashes),
+        False = retries are used up and the caller should fall back."""
+        if res.retry and attempt < res.max_attempts:
+            trace(agent, f"FAIL (transient) {err} -> raising so RetryPolicy retries this node only")
+            return True
+        if not res.isolate:
+            why = "retries exhausted" if res.retry else "no retry policy"
+            trace(agent, f"FAIL (transient) {err} -> {why}, error propagates")
+            return True
+        trace(agent, f"FAIL (transient) {err} -> retries exhausted after {attempt} attempt(s), falling back")
+        return False
+
+    def crash(agent: str, err: Exception) -> None:
+        trace(agent, f"CRASH {err} -> unhandled, the run aborts")
+
     # -- planner -------------------------------------------------------------
     def planner(state: PipelineState) -> dict:
-        trace("planner", f"planning task: {state['task']!r}")
-        plan = llm.plan(state["task"])
-        trace("planner", "subtasks -> " + ", ".join(s.id for s in plan.subtasks))
-        return {"subtasks": plan.subtasks, "round": 1}
+        task = state["task"]
+        attempt, fault = faults.check("planner", "plan")
+        trace("planner", f"planning task: {task!r} (attempt {attempt})")
+        source = "llm"
+        try:
+            if fault in ("transient", "permanent"):
+                faults.raise_for("planner", fault, attempt)
+            plan = llm.plan(task)
+        except TransientAgentError as e:
+            if retry_or_fall_back("planner", e, attempt):
+                raise
+            plan, source = template_plan(task), "template"
+        except Exception as e:
+            if not res.isolate:
+                crash("planner", e)
+                raise
+            trace("planner", f"FAIL (permanent) {e} -> falling back to the built-in template plan")
+            plan, source = template_plan(task), "template"
+        trace("planner", f"subtasks ({source}) -> " + ", ".join(s.id for s in plan.subtasks))
+        return {"subtasks": plan.subtasks, "round": 1, "plan_source": source}
 
     def fan_out(state: PipelineState) -> list[Send]:
         """One ``Send`` per subtask: LangGraph runs them in the same superstep, in parallel."""
@@ -72,11 +114,9 @@ def make_nodes(d: Deps):
                 faults.raise_for(name, fault, attempt)
             output = BAD_OUTPUT if fault == "bad_output" else llm.work(inp["task"], st, inp["feedback"])
         except TransientAgentError as e:
-            if res.retry:
-                trace(name, f"FAIL (transient) {e} -> raising so RetryPolicy retries this branch only")
-            else:
-                trace(name, f"FAIL (transient) {e} -> no retry policy, error propagates")
-            raise
+            if retry_or_fall_back(name, e, attempt):
+                raise
+            return failure(e)
         except Exception as e:  # permanent errors, refusals, bugs
             if not res.isolate:
                 trace(name, f"CRASH {e} -> unhandled, the whole superstep aborts")
@@ -102,7 +142,26 @@ def make_nodes(d: Deps):
                        + (f"; failed: {failed}" if failed else ""))
 
         # 2. Soft failures: an LLM review of the results that did come back.
-        report = llm.judge(state["task"], subtasks, ok) if ok else None
+        #    If the LLM judge itself is down, fall back to rule-based checks.
+        report, reviewed_by = None, "llm"
+        if ok:
+            attempt, fault = faults.check("judge", f"round-{rnd}")
+            try:
+                if fault in ("transient", "permanent"):
+                    faults.raise_for("judge", fault, attempt)
+                report = llm.judge(state["task"], subtasks, ok)
+            except TransientAgentError as e:
+                if retry_or_fall_back("judge", e, attempt):
+                    raise
+                report, reviewed_by = rule_based_review(ok), "rules"
+            except Exception as e:
+                if not res.isolate:
+                    crash("judge", e)
+                    raise
+                trace("judge", f"FAIL (permanent) {e} -> falling back to rule-based checks; "
+                               "the verdict will be marked UNREVIEWED")
+                report, reviewed_by = rule_based_review(ok), "rules"
+
         scores = {s.subtask_id: s.score for s in (report.scores if report else [])}
         notes = {s.subtask_id: s.issues for s in (report.scores if report else []) if s.issues}
         for sid in failed:
@@ -117,7 +176,7 @@ def make_nodes(d: Deps):
         redo = failed + low
         usable = len(subtasks) - len(redo)
         if not redo:
-            decision = "approve"
+            decision = "approve" if reviewed_by == "llm" else "approve_unreviewed"
         elif res.recover and rnd < res.max_rounds:
             decision = "revise"
         elif usable >= res.min_usable:
@@ -128,19 +187,22 @@ def make_nodes(d: Deps):
         missing = redo if decision in ("approve_degraded", "reject") else []
         summary = {
             "approve": "All subtasks passed review.",
+            "approve_unreviewed": "All subtasks passed automatic checks, but the LLM judge was down: "
+                                  "quality was NOT reviewed.",
             "revise": f"Sending {redo} to the fallback worker (round {rnd + 1}).",
             "approve_degraded": f"Accepted with gaps: {missing} could not be produced.",
             "reject": f"Only {usable}/{len(subtasks)} usable results; below the minimum of {res.min_usable}.",
         }[decision]
         trace("judge", f"verdict: {decision.upper()} - {summary}")
 
-        verdict = Verdict(decision=decision, round=rnd, scores=scores, missing=missing,
-                          redo=redo if decision == "revise" else [], notes=notes, summary=summary)
+        verdict = Verdict(decision=decision, reviewed_by=reviewed_by, round=rnd, scores=scores,
+                          missing=missing, redo=redo if decision == "revise" else [], notes=notes,
+                          summary=summary)
         update: dict = {"verdict": verdict}
         if decision == "revise":
             update["round"] = rnd + 1
         else:
-            update["final_report"] = build_report(state["task"], subtasks, results, verdict)
+            update["final_report"] = build_report(state, results, verdict)
         return update
 
     def route_after_judge(state: PipelineState):
@@ -158,9 +220,14 @@ def make_nodes(d: Deps):
     return planner, fan_out, run_worker, judge, route_after_judge
 
 
-def build_report(task: str, subtasks: list[SubTask], results: dict, v: Verdict) -> str:
-    lines = [f"# {task}", "", f"Verdict: {v['decision'].upper()} - {v['summary']}", ""]
-    for s in subtasks:
+def build_report(state: PipelineState, results: dict, v: Verdict) -> str:
+    lines = [f"# {state['task']}", "", f"Verdict: {v['decision'].upper()} - {v['summary']}"]
+    if state.get("plan_source") == "template":
+        lines.append("Note: the planner was down; this report follows the built-in template plan.")
+    if v["reviewed_by"] == "rules":
+        lines.append("Note: the LLM judge was down; scores below come from rule-based checks only.")
+    lines.append("")
+    for s in state["subtasks"]:
         r: Optional[WorkerResult] = results.get(s.id)
         if s.id in v["missing"] or r is None or r["status"] != "ok":
             lines += [f"## {s.title}", "_[MISSING - this section could not be produced]_", ""]

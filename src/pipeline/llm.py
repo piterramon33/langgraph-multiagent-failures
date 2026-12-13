@@ -27,10 +27,46 @@ class LLM(Protocol):
 
 
 # ---------------------------------------------------------------------------
-# Offline stub
+# Model-free fallbacks: what the graph uses when the planner or judge is down
 # ---------------------------------------------------------------------------
 
 JUNK_MARKERS = ("lorem ipsum", "as an ai", "i cannot help")
+
+
+def template_plan(task: str) -> Plan:
+    """A fixed three-part plan that works for almost any task. Worse than a real plan,
+    far better than no plan: it lets the workers start when the planner is down."""
+    return Plan(
+        subtasks=[
+            SubTask(id="landscape", title="Landscape research",
+                    instructions=f"Map the current landscape for: {task}. Name key players and trends."),
+            SubTask(id="risks", title="Risk analysis",
+                    instructions=f"List the main risks and failure modes for: {task}, with mitigations."),
+            SubTask(id="plan", title="Action plan",
+                    instructions=f"Propose a concrete 30/60/90-day plan for: {task}."),
+        ]
+    )
+
+
+def rule_based_review(results: list[WorkerResult], good_score: int = 6) -> JudgeReport:
+    """Cheap deterministic checks: is there an answer, and is it obviously junk?
+
+    It can catch empty, tiny or boilerplate output. It cannot judge quality, so a run
+    approved by it must be labelled as unreviewed."""
+    scores = []
+    for r in results:
+        text = r["output"].lower()
+        if len(text) < 80 or any(m in text for m in JUNK_MARKERS):
+            scores.append(ResultScore(subtask_id=r["subtask_id"], score=2,
+                                      issues="Off-topic or non-answer; does not address the subtask."))
+        else:
+            scores.append(ResultScore(subtask_id=r["subtask_id"], score=good_score, issues=""))
+    return JudgeReport(scores=scores, summary=f"Rule-checked {len(scores)} result(s).")
+
+
+# ---------------------------------------------------------------------------
+# Offline stub
+# ---------------------------------------------------------------------------
 
 
 class StubLLM:
@@ -43,16 +79,7 @@ class StubLLM:
 
     def plan(self, task: str) -> Plan:
         time.sleep(self.latency / 4)
-        return Plan(
-            subtasks=[
-                SubTask(id="landscape", title="Landscape research",
-                        instructions=f"Map the current landscape for: {task}. Name key players and trends."),
-                SubTask(id="risks", title="Risk analysis",
-                        instructions=f"List the main risks and failure modes for: {task}, with mitigations."),
-                SubTask(id="plan", title="Action plan",
-                        instructions=f"Propose a concrete 30/60/90-day plan for: {task}."),
-            ]
-        )
+        return template_plan(task)
 
     def work(self, task: str, subtask: SubTask, feedback: Optional[str]) -> str:
         time.sleep(self.latency)
@@ -66,15 +93,7 @@ class StubLLM:
 
     def judge(self, task: str, subtasks: list[SubTask], results: list[WorkerResult]) -> JudgeReport:
         time.sleep(self.latency / 4)
-        scores = []
-        for r in results:
-            text = r["output"].lower()
-            if len(text) < 80 or any(m in text for m in JUNK_MARKERS):
-                scores.append(ResultScore(subtask_id=r["subtask_id"], score=2,
-                                          issues="Off-topic or non-answer; does not address the subtask."))
-            else:
-                scores.append(ResultScore(subtask_id=r["subtask_id"], score=8, issues=""))
-        return JudgeReport(scores=scores, summary=f"Scored {len(scores)} result(s).")
+        return rule_based_review(results, good_score=8)
 
 
 # ---------------------------------------------------------------------------

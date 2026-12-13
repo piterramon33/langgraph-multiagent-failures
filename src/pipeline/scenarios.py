@@ -1,4 +1,4 @@
-"""Seven failure scenarios, each a different answer to "what happens when one agent fails?"."""
+"""Ten failure scenarios, each a different answer to "what happens when one agent fails?"."""
 
 from __future__ import annotations
 
@@ -90,6 +90,31 @@ SCENARIOS: dict[str, Scenario] = {s.key: s for s in [
         faults={"worker-1": Fault("permanent"), "worker-2": Fault("permanent"),
                 "fallback-worker": Fault("permanent")},
         expect="reject",
+    ),
+    Scenario(
+        key="retries_exhausted",
+        title="Transient failure that never clears -> retries exhausted -> fallback",
+        story="worker-2 is rate limited on every attempt, so RetryPolicy runs out after 3 tries.",
+        lesson="Without a cap on retries this would end like 'crash'. The node knows its attempt "
+               "number, turns the last failure into a failure record, and the fallback worker covers it.",
+        faults={"worker-2": Fault("transient")},
+    ),
+    Scenario(
+        key="planner_down",
+        title="Planner fails -> template plan",
+        story="The planner's model call fails permanently before any work exists.",
+        lesson="There is nothing to degrade to yet, so the planner falls back to a built-in template "
+               "plan. The run completes and the report says the plan was not tailored.",
+        faults={"planner": Fault("permanent")},
+    ),
+    Scenario(
+        key="judge_down",
+        title="Judge fails -> rule-based checks, verdict marked unreviewed",
+        story="The LLM judge fails on every round, and worker-3 also returns junk.",
+        lesson="Rule-based checks still catch missing and junk output and trigger the fallback "
+               "worker, but they can't judge quality, so the run ends APPROVE_UNREVIEWED, not APPROVE.",
+        faults={"judge": Fault("permanent"), "worker-3": Fault("bad_output")},
+        expect="approve_unreviewed",
     ),
 ]}
 
