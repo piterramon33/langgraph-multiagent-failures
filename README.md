@@ -285,6 +285,46 @@ the report replaced its text with `MISSING`. Now the verdict tells the two gaps 
 `missing` (nothing was produced) and `below_bar` (produced, but failed the final review). A
 below-bar section stays in the report under a `BELOW THE BAR` warning with the judge's reason.
 
+### Real output: all eleven on Claude, on a flaky network
+
+`python -m pipeline --llm claude`, all eleven scenarios: about 110 model calls, 120k tokens,
+**est. $1.31** at list prices. The network was unreliable for most of the run: connection resets,
+DNS failures (`getaddrinfo failed`) and 5-second connect timeouts. That made 24 *real* failures
+on top of the injected ones, in 9 of the 11 scenarios:
+
+```
+scenario           final verdict     real network errors (agent)   tokens  est. cost
+happy              approve           3 (worker-3)                  13.1k   $0.133
+transient          approve           1 (worker-3)                  17.7k   $0.194
+crash              approve           1 (worker-3)                   8.9k   $0.108
+recover            approve           3 (worker-3)                  13.1k   $0.142
+bad_output         approve           4 (worker-2, fallback)        13.1k   $0.135
+degraded           approve_degraded  1 (worker-3)                  10.1k   $0.111
+reject             reject            0                              6.8k   $0.075
+retries_exhausted  approve_degraded  3 (fallback)                  12.7k   $0.140
+planner_down       approve           2 (worker-2, worker-3)         6.2k   $0.076
+judge_down         approve_degraded  6 (worker-2, fallback)         4.3k   $0.054
+inconsistent       approve           0                             14.0k   $0.145
+```
+
+No run crashed and none reported a section it didn't have. In `happy`, worker-3 lost its
+connection 3 times; it fell back to a failure record, and the fallback worker covered it.
+`retries_exhausted` and `judge_down` ended `approve_degraded` instead of their scripted
+verdicts. In both, the network also took out the fallback worker, so the section really
+couldn't be produced, and the verdict says so. In `crash`, the naive graph lost *two* workers
+in the same superstep: the injected worker-2 and the real worker-3. The checkpoint after the
+crash shows both as `FAILED`, and the resume re-ran exactly those two.
+
+What the costs show:
+
+- The happy path is not the cheapest run. Runs with a failure *before* the expensive part are
+  cheaper: `reject` stops early, and `planner_down` skips the planning call.
+- `transient` was the most expensive run ($0.19), and the scripted retries were not the reason.
+  The consistency check gave worker-3's section 5/10 for putting the pilot in dispatch, which
+  the use-case section had ruled out. That cost a fallback call and a second judge round.
+- `judge_down` was the cheapest run ($0.05), because the LLM judge never billed. It is also the
+  one run whose quality nobody reviewed. A cheap run is not a sign of a healthy one.
+
 ### Real output: Claude on scenarios 8-10
 
 ```
