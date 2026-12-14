@@ -259,6 +259,32 @@ Every role retried 3 times and then fell back: a template plan, failure records,
 checks (which still flagged the placeholders). The fallback worker's 9 attempts failed too, so
 the run ended `REJECT - Only 0/3 usable results`, not with a crash or a fake approval.
 
+### Real output: what failure costs (tokens and cost per agent)
+
+With Claude, every run also prints tokens and an estimated cost per agent (list prices from
+`src/pipeline/usage.py`; your Console has the billed amount). Injected failures never reach the
+model, so they cost nothing; what costs money is the recovery: the fallback worker, and the judge
+reading every section again. `python -m pipeline --llm claude --scenario recover`:
+
+```
+calls per agent: planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=1, judge=3   wall time: 108.47s
+tokens and est. cost (list prices): planner 530 in / 897 out $0.020; worker-1 326 in / 741 out $0.016;
+  worker-3 314 in / 838 out $0.018; fallback-worker 2.1k in / 716 out $0.023; judge 5.3k in / 2.3k out $0.067
+  total: 14.0k tokens, $0.143
+```
+
+The judge is almost half the bill: it reads all three sections every round. The fallback worker
+reads more than any first-round worker (2.1k tokens in vs about 300), because it now gets the
+sections that passed as context. `judge=3` is a real connection reset in round 2, retried by
+`RetryPolicy`. A call that never got a response records no tokens.
+
+The same run found a bug in the consistency check. In round 2 the stricter judge gave 5/10 to a
+section it had passed in round 1, because it ignored the pilot choices and timeline of another
+section. Round 2 is the last round, so the verdict said that section "could not be produced" and
+the report replaced its text with `MISSING`. Now the verdict tells the two gaps apart:
+`missing` (nothing was produced) and `below_bar` (produced, but failed the final review). A
+below-bar section stays in the report under a `BELOW THE BAR` warning with the judge's reason.
+
 ### Real output: Claude on scenarios 8-10
 
 ```
@@ -333,6 +359,7 @@ src/pipeline/
   graph.py      StateGraph wiring, Send fan-out, RetryPolicy on every node, InMemorySaver
   scenarios.py  the eleven scenarios and the runner (crash -> inspect -> fix -> resume)
   trace.py      timestamped event log
+  usage.py      tokens and estimated cost per agent (list prices, fallback attempts priced per model)
   __main__.py   CLI
 tests/test_scenarios.py
 ```

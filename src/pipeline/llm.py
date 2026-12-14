@@ -14,11 +14,13 @@ import time
 from typing import Optional, Protocol
 
 from .faults import PermanentAgentError, TransientAgentError
+from .usage import UsageMeter
 from .state import JudgeReport, Plan, ResultScore, Section, SubTask, WorkerResult
 
 
 class LLM(Protocol):
     name: str
+    meter: Optional[UsageMeter]  # when set, every paid response is recorded here
 
     def plan(self, task: str) -> Plan: ...
 
@@ -83,6 +85,7 @@ class StubLLM:
     """Deterministic stand-in for a model. ``latency`` makes parallelism visible."""
 
     name = "stub"
+    meter: Optional[UsageMeter] = None  # the stub makes no paid calls, so it records nothing
 
     def __init__(self, latency: float = 0.5):
         self.latency = latency
@@ -123,6 +126,7 @@ class ClaudeLLM:
     """
 
     name = "claude"
+    meter: Optional[UsageMeter] = None  # set per run; records tokens of every response
 
     def __init__(self, model: Optional[str] = None):
         import anthropic  # lazy: the stub path must work without network or credentials
@@ -146,6 +150,8 @@ class ClaudeLLM:
             raise TransientAgentError(f"{type(e).__name__}: {e}") from e
         except a.APIStatusError as e:  # 400/401/403/404 ... retrying will not help
             raise PermanentAgentError(f"{type(e).__name__}: {e}") from e
+        if self.meter is not None:  # before the refusal check: a declined call can still bill
+            self.meter.record(response)
         if response.stop_reason == "refusal":
             raise PermanentAgentError("model refused the request")
         return response

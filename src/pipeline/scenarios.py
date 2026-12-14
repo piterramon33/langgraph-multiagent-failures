@@ -14,6 +14,7 @@ from .faults import Fault, FaultInjector
 from .graph import build_graph
 from .llm import LLM
 from .trace import Event, Tracer
+from .usage import AgentUsage, UsageMeter
 
 DEFAULT_TASK = "Adopt AI agents in a 50-person logistics company"
 
@@ -139,6 +140,7 @@ class Outcome:
     crashed: bool = False
     crash_error: Optional[str] = None
     tasks_at_crash: list[tuple[str, str]] = field(default_factory=list)  # (task name, status)
+    usage: dict[str, AgentUsage] = field(default_factory=dict)  # real model calls only
 
     @property
     def decision(self) -> Optional[str]:
@@ -149,7 +151,10 @@ def run_scenario(sc: Scenario, llm: LLM, task: str = DEFAULT_TASK,
                  console: Optional[Console] = None, quiet: bool = False) -> Outcome:
     faults = FaultInjector(faults={k: replace(v) for k, v in sc.faults.items()})  # fresh copy
     tracer = Tracer(console=console, quiet=quiet)
-    graph = build_graph(Deps(llm=llm, faults=faults, trace=tracer, resilience=sc.resilience))
+    meter = UsageMeter()
+    llm.meter = meter  # scenarios run one at a time, so one meter per run is safe
+    graph = build_graph(Deps(llm=llm, faults=faults, trace=tracer, resilience=sc.resilience,
+                             meter=meter))
     config = {"configurable": {"thread_id": f"{sc.key}-{uuid.uuid4().hex[:8]}"}}
 
     crashed, crash_error, tasks_at_crash = False, None, []
@@ -172,10 +177,10 @@ def run_scenario(sc: Scenario, llm: LLM, task: str = DEFAULT_TASK,
         tracer("runtime", f"judge ran? {'verdict' in snap.values}. next={snap.next}")
         if sc.fix_and_resume is None:
             return Outcome(sc, None, dict(faults.calls), time.perf_counter() - t0, tracer.events,
-                           crashed, crash_error, tasks_at_crash)
+                           crashed, crash_error, tasks_at_crash, meter.snapshot())
         faults.clear(sc.fix_and_resume)
         tracer("operator", f"backend for {sc.fix_and_resume} fixed -> graph.invoke(None, same thread) to resume")
         state = graph.invoke(None, config)
 
     return Outcome(sc, state, dict(faults.calls), time.perf_counter() - t0, tracer.events,
-                   crashed, crash_error, tasks_at_crash)
+                   crashed, crash_error, tasks_at_crash, meter.snapshot())

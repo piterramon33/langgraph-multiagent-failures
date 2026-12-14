@@ -55,7 +55,8 @@ class Verdict(TypedDict):
     reviewed_by: Literal["llm", "rules"]  # "rules" = LLM judge was down, only automatic checks ran
     round: int
     scores: dict[str, int]
-    missing: list[str]  # subtask ids with no usable result
+    missing: list[str]  # subtask ids with no result at all (every attempt failed)
+    below_bar: list[str]  # produced, but scored below the bar in the final round; kept, flagged
     redo: list[str]  # subtask ids sent back for another attempt
     notes: dict[str, str]  # per-subtask feedback (judge issues or the worker's error)
     summary: str

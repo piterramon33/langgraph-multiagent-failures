@@ -86,6 +86,18 @@ def test_double_failure_degrades_and_names_the_gap(llm):
     assert "MISSING" in out.state["final_report"]
 
 
+def test_section_that_exists_but_fails_final_review_is_flagged_not_called_missing(llm):
+    # worker-3 returns junk, and so does the fallback: the section exists but never passes.
+    out = run_adhoc(llm, {"worker-3": Fault("bad_output"), "fallback-worker": Fault("bad_output")})
+    v = out.state["verdict"]
+    assert v["decision"] == "approve_degraded"
+    assert v["missing"] == [] and v["below_bar"] == ["plan"]
+    assert "scored below the bar" in v["summary"] and "could not be produced" not in v["summary"]
+    report = out.state["final_report"]
+    assert "BELOW THE BAR" in report and "MISSING" not in report
+    assert "Off-topic or non-answer" in report  # the reader sees why
+
+
 def test_too_many_failures_rejects(llm):
     out = run("reject", llm)
     assert out.decision == "reject"
@@ -217,6 +229,78 @@ def test_rule_check_flags_template_placeholders_only(text, flagged):
     r = {"subtask_id": "s", "worker": "w", "status": "ok", "output": text, "error": None, "round": 1}
     [score] = rule_based_review([r]).scores
     assert (score.score < 6) is flagged
+
+
+# -- token usage and cost ------------------------------------------------------
+
+
+class MeteredStub(StubLLM):
+    """Stub that reports usage like a paid model: 1000 tokens in, 100 out, per call."""
+
+    def _bill(self):
+        if self.meter is not None:
+            self.meter.add("claude-opus-5-5", 1000, 100)
+
+    def plan(self, task):
+        self._bill()
+        return super().plan(task)
+
+    def work(self, task, subtask, feedback, context=None):
+        self._bill()
+        return super().work(task, subtask, feedback, context)
+
+    def judge(self, task, subtasks, results):
+        self._bill()
+        return super().judge(task, subtasks, results)
+
+
+def test_price_uses_list_prices_per_million_tokens():
+    from pipeline.usage import price
+    assert price("claude-opus-5-5", 1_000_000, 1_000_000) == pytest.approx(24.0)
+    assert price("claude-opus-5-5", 0, 0, cache_read=1_000_000) == pytest.approx(0.20)
+    assert price("claude-opus-5-5", 0, 0, cache_write=1_000_000) == pytest.approx(5.0)
+    assert price("some-unknown-model", 10, 10) is None
+
+
+def test_record_prices_each_fallback_attempt_at_its_own_model():
+    from types import SimpleNamespace as NS
+    from pipeline.usage import UsageMeter
+    meter = UsageMeter()
+    with meter.agent("judge"):
+        # No fallback: top-level usage is everything.
+        meter.record(NS(model="claude-opus-5-5", usage=NS(input_tokens=1000, output_tokens=500)))
+        # Fallback ran: iterations list both attempts; top-level usage would undercount.
+        meter.record(NS(model="claude-opus-4-8", usage=NS(
+            input_tokens=1000, output_tokens=400,
+            iterations=[NS(type="message", model="claude-opus-5-5", input_tokens=1000, output_tokens=50),
+                        NS(type="fallback_message", model="claude-opus-4-8",
+                           input_tokens=1000, output_tokens=400)])))
+    u = meter.snapshot()["judge"]
+    assert u.calls == 2
+    assert (u.input_tokens, u.output_tokens) == (3000, 950)
+    expected = (1000 * 4 + 500 * 20 + 1000 * 4 + 50 * 20 + 1000 * 5 + 400 * 25) / 1e6
+    assert u.cost == pytest.approx(expected) and not u.unpriced
+
+
+def test_usage_is_attributed_per_agent_and_counts_only_real_model_calls():
+    out = run_scenario(SCENARIOS["transient"], MeteredStub(latency=0.05), quiet=True)
+    assert out.calls["worker-2"] == 3  # three attempts...
+    assert out.usage["worker-2"].calls == 1  # ...but the two injected 429s never reached a model
+    assert {a: u.calls for a, u in out.usage.items()} == ONE_EACH
+    assert out.usage["worker-1"].input_tokens == 1000
+
+
+def test_recovery_cost_shows_up_on_the_agents_that_did_the_extra_work():
+    from pipeline.usage import total
+    happy = run_scenario(SCENARIOS["happy"], MeteredStub(latency=0.05), quiet=True)
+    recover = run_scenario(SCENARIOS["recover"], MeteredStub(latency=0.05), quiet=True)
+    assert "worker-2" not in recover.usage  # it failed before calling the model
+    assert recover.usage["fallback-worker"].calls == 1 and recover.usage["judge"].calls == 2
+    assert total(recover.usage).cost > total(happy.usage).cost  # failures cost money even when recovered
+
+
+def test_stub_runs_record_no_usage(llm):
+    assert run("happy", llm).usage == {}
 
 
 # -- every scenario -----------------------------------------------------------

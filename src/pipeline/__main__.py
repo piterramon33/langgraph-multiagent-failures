@@ -11,6 +11,7 @@ from rich.table import Table
 
 from .llm import make_llm
 from .scenarios import DEFAULT_TASK, SCENARIOS, Outcome, run_scenario
+from .usage import AgentUsage, total
 
 
 AGENT_ORDER = ["planner", "worker-1", "worker-2", "worker-3", "fallback-worker", "judge"]
@@ -21,10 +22,28 @@ def fmt_calls(calls: dict[str, int]) -> str:
     return ", ".join(f"{k}={calls[k]}" for k in keys) or "-"
 
 
+def k(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def fmt_cost(u: AgentUsage) -> str:
+    return f"${u.cost:.3f}" + ("+" if u.unpriced else "")  # "+": a model with no known price ran
+
+
+def fmt_usage(usage: dict[str, AgentUsage]) -> str:
+    keys = sorted(usage, key=lambda a: AGENT_ORDER.index(a) if a in AGENT_ORDER else len(AGENT_ORDER))
+    parts = [f"{a} {k(u.input_tokens)} in / {k(u.output_tokens)} out {fmt_cost(u)}" for a in keys
+             for u in [usage[a]]]
+    t = total(usage)
+    return "; ".join(parts) + f"   [bold]total:[/bold] {k(t.tokens)} tokens, {fmt_cost(t)}"
+
+
 def show(console: Console, out: Outcome, show_report: bool) -> None:
     sc = out.scenario
     calls = fmt_calls(out.calls)
     console.print(f"\n[bold]calls per agent:[/bold] {calls}   [bold]wall time:[/bold] {out.elapsed:.2f}s")
+    if out.usage:
+        console.print(f"[bold]tokens and est. cost (list prices):[/bold] {fmt_usage(out.usage)}")
     if out.crashed:
         console.print(f"[red]crashed on first run:[/red] {out.crash_error}")
     v = (out.state or {}).get("verdict")
@@ -67,14 +86,24 @@ def main(argv: list[str] | None = None) -> int:
         outcomes.append(out)
 
     if len(outcomes) > 1:
+        paid = any(o.usage for o in outcomes)
         t = Table(title="Summary: what happens when one agent fails")
-        for col in ("scenario", "crashed?", "final verdict", "calls per agent", "time"):
+        cols = ["scenario", "crashed?", "final verdict", "calls per agent", "time"]
+        for col in cols + (["tokens", "est. cost"] if paid else []):
             t.add_column(col)
         for o in outcomes:
-            t.add_row(o.scenario.key, "yes -> resumed" if o.crashed else "no", o.decision or "-",
-                      fmt_calls(o.calls), f"{o.elapsed:.2f}s")
+            row = [o.scenario.key, "yes -> resumed" if o.crashed else "no", o.decision or "-",
+                   fmt_calls(o.calls), f"{o.elapsed:.2f}s"]
+            if paid:
+                u = total(o.usage)
+                row += [k(u.tokens), fmt_cost(u)]
+            t.add_row(*row)
         console.print()
         console.print(t)
+        if paid:
+            grand = total({o.scenario.key: total(o.usage) for o in outcomes})
+            console.print(f"[bold]all scenarios:[/bold] {k(grand.tokens)} tokens, est. {fmt_cost(grand)} "
+                          "at list prices (your Console has the billed amount)")
     return 0
 
 

@@ -12,7 +12,7 @@ With ``Resilience.isolate=False`` (the naive graph) every error propagates inste
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from langgraph.graph import END
@@ -22,6 +22,7 @@ from .faults import FaultInjector, TransientAgentError
 from .llm import LLM, rule_based_review, template_plan
 from .state import PipelineState, Section, SubTask, Verdict, WorkerInput, WorkerResult
 from .trace import Tracer
+from .usage import UsageMeter
 
 # Output written by a worker whose fault mode is "bad_output": the call succeeds,
 # nothing raises, and only the judge can tell the answer is useless.
@@ -55,10 +56,11 @@ class Deps:
     faults: FaultInjector
     trace: Tracer
     resilience: Resilience
+    meter: UsageMeter = field(default_factory=UsageMeter)
 
 
 def make_nodes(d: Deps):
-    llm, faults, trace, res = d.llm, d.faults, d.trace, d.resilience
+    llm, faults, trace, res, meter = d.llm, d.faults, d.trace, d.resilience, d.meter
 
     def retry_or_fall_back(agent: str, err: TransientAgentError, attempt: int) -> bool:
         """For a transient error: True = re-raise (RetryPolicy retries, or the run crashes),
@@ -85,7 +87,8 @@ def make_nodes(d: Deps):
         try:
             if fault in ("transient", "permanent"):
                 faults.raise_for("planner", fault, attempt)
-            plan = llm.plan(task)
+            with meter.agent("planner"):
+                plan = llm.plan(task)
         except TransientAgentError as e:
             if retry_or_fall_back("planner", e, attempt):
                 raise
@@ -127,7 +130,8 @@ def make_nodes(d: Deps):
             elif fault == "generic_output":
                 output = GENERIC_OUTPUT
             else:
-                output = llm.work(inp["task"], st, inp["feedback"], ctx or None)
+                with meter.agent(name):
+                    output = llm.work(inp["task"], st, inp["feedback"], ctx or None)
         except TransientAgentError as e:
             if retry_or_fall_back(name, e, attempt):
                 raise
@@ -164,7 +168,8 @@ def make_nodes(d: Deps):
             try:
                 if fault in ("transient", "permanent"):
                     faults.raise_for("judge", fault, attempt)
-                report = llm.judge(state["task"], subtasks, ok)
+                with meter.agent("judge"):
+                    report = llm.judge(state["task"], subtasks, ok)
             except TransientAgentError as e:
                 if retry_or_fall_back("judge", e, attempt):
                     raise
@@ -199,19 +204,27 @@ def make_nodes(d: Deps):
         else:
             decision = "reject"
 
-        missing = redo if decision in ("approve_degraded", "reject") else []
+        final = decision in ("approve_degraded", "reject")
+        # Two different gaps: nothing was produced, or something was produced but failed review.
+        # Reporting the second as "missing" would throw away text that exists.
+        missing = failed if final else []
+        below_bar = low if final else []
+        gaps = "; ".join(filter(None, [
+            f"{missing} could not be produced" if missing else "",
+            f"{below_bar} scored below the bar and are flagged in the report" if below_bar else "",
+        ]))
         summary = {
             "approve": "All subtasks passed review.",
             "approve_unreviewed": "All subtasks passed automatic checks, but the LLM judge was down: "
                                   "quality was NOT reviewed.",
             "revise": f"Sending {redo} to the fallback worker (round {rnd + 1}).",
-            "approve_degraded": f"Accepted with gaps: {missing} could not be produced.",
+            "approve_degraded": f"Accepted with gaps: {gaps}.",
             "reject": f"Only {usable}/{len(subtasks)} usable results; below the minimum of {res.min_usable}.",
         }[decision]
         trace("judge", f"verdict: {decision.upper()} - {summary}")
 
         verdict = Verdict(decision=decision, reviewed_by=reviewed_by, round=rnd, scores=scores,
-                          missing=missing, redo=redo if decision == "revise" else [], notes=notes,
+                          missing=missing, below_bar=below_bar, redo=redo if decision == "revise" else [], notes=notes,
                           summary=summary)
         update: dict = {"verdict": verdict}
         if decision == "revise":
@@ -252,6 +265,10 @@ def build_report(state: PipelineState, results: dict, v: Verdict) -> str:
         r: Optional[WorkerResult] = results.get(s.id)
         if s.id in v["missing"] or r is None or r["status"] != "ok":
             lines += [f"## {s.title}", "_[MISSING - this section could not be produced]_", ""]
+        elif s.id in v.get("below_bar", []):
+            issue = v["notes"].get(s.id, "").strip()
+            lines += [f"## {s.title}  (by {r['worker']}, score {v['scores'].get(s.id)}/10)",
+                      f"_[BELOW THE BAR - read with care: {issue or 'no details'}]_", r["output"], ""]
         else:
             lines += [f"## {s.title}  (by {r['worker']}, score {v['scores'].get(s.id)}/10)", r["output"], ""]
     return "\n".join(lines)
