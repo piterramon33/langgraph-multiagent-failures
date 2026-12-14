@@ -83,6 +83,11 @@ class PipelineState(TypedDict, total=False):
     final_report: str
 
 
+class Section(TypedDict):
+    title: str
+    output: str
+
+
 class WorkerInput(TypedDict):
     """Private input for one worker invocation, delivered through ``Send``."""
 
@@ -91,3 +96,6 @@ class WorkerInput(TypedDict):
     worker: str
     round: int
     feedback: Optional[str]
+    # Sections that already passed review. None for the parallel workers (they can't see
+    # each other); the fallback worker gets them so its redo fits the rest of the answer.
+    context: Optional[list[Section]]

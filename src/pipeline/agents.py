@@ -20,12 +20,20 @@ from langgraph.types import Send
 
 from .faults import FaultInjector, TransientAgentError
 from .llm import LLM, rule_based_review, template_plan
-from .state import PipelineState, SubTask, Verdict, WorkerInput, WorkerResult
+from .state import PipelineState, Section, SubTask, Verdict, WorkerInput, WorkerResult
 from .trace import Tracer
 
 # Output written by a worker whose fault mode is "bad_output": the call succeeds,
 # nothing raises, and only the judge can tell the answer is useless.
 BAD_OUTPUT = "As an AI, I cannot help with that. Lorem ipsum dolor sit amet."
+
+# Output for "generic_output": fluent, on-topic, and useless, because it is a template that
+# ignores what the other workers chose. The Claude happy-path run produced this unprompted.
+GENERIC_OUTPUT = (
+    "Rollout plan: phase 1 pilots [Use Case A] with [Tool X] in one depot. Phase 2 expands to "
+    "[Use Case B/C] across sites. Success is tracked with [KPI 1] and [KPI 2], reviewed monthly "
+    "by a steering group, with training for every affected team before go-live."
+)
 
 
 @dataclass
@@ -95,7 +103,7 @@ def make_nodes(d: Deps):
         """One ``Send`` per subtask: LangGraph runs them in the same superstep, in parallel."""
         return [
             Send("worker", WorkerInput(task=state["task"], subtask=st, worker=f"worker-{i}",
-                                       round=1, feedback=None))
+                                       round=1, feedback=None, context=None))
             for i, st in enumerate(state["subtasks"], start=1)
         ]
 
@@ -103,7 +111,9 @@ def make_nodes(d: Deps):
     def run_worker(inp: WorkerInput) -> dict:
         name, st = inp["worker"], inp["subtask"]
         attempt, fault = faults.check(name, st.id)
-        trace(name, f"start '{st.id}' (attempt {attempt})")
+        ctx = inp.get("context") or []
+        given = f", given {len(ctx)} passed section(s) as context" if ctx else ""
+        trace(name, f"start '{st.id}' (attempt {attempt}{given})")
 
         def failure(err: Exception) -> dict:
             return {"results": [WorkerResult(subtask_id=st.id, worker=name, status="failed",
@@ -112,7 +122,12 @@ def make_nodes(d: Deps):
         try:
             if fault in ("transient", "permanent"):
                 faults.raise_for(name, fault, attempt)
-            output = BAD_OUTPUT if fault == "bad_output" else llm.work(inp["task"], st, inp["feedback"])
+            if fault == "bad_output":
+                output = BAD_OUTPUT
+            elif fault == "generic_output":
+                output = GENERIC_OUTPUT
+            else:
+                output = llm.work(inp["task"], st, inp["feedback"], ctx or None)
         except TransientAgentError as e:
             if retry_or_fall_back(name, e, attempt):
                 raise
@@ -210,10 +225,16 @@ def make_nodes(d: Deps):
         if v["decision"] != "revise":
             return END
         by_id = {s.id: s for s in state["subtasks"]}
+        results = {r["subtask_id"]: r for r in state.get("results", [])}
+        # The parallel workers couldn't see each other. The redo can: hand it every section
+        # that passed, so it builds on their choices instead of guessing again.
+        passed = [Section(title=s.title, output=results[s.id]["output"])
+                  for s in state["subtasks"]
+                  if s.id not in v["redo"] and results.get(s.id, {}).get("status") == "ok"]
         return [
             Send("fallback_worker", WorkerInput(task=state["task"], subtask=by_id[sid],
                                                 worker="fallback-worker", round=state["round"],
-                                                feedback=v["notes"].get(sid)))
+                                                feedback=v["notes"].get(sid), context=passed))
             for sid in v["redo"]
         ]
 

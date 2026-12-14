@@ -116,6 +116,16 @@ SCENARIOS: dict[str, Scenario] = {s.key: s for s in [
         faults={"judge": Fault("permanent"), "worker-3": Fault("bad_output")},
         expect="approve_unreviewed",
     ),
+    Scenario(
+        key="inconsistent",
+        title="Plausible but generic output -> sections checked against each other",
+        story="worker-3 writes a fluent plan full of placeholders ([Use Case A], [Tool X]) that "
+              "ignores what workers 1 and 2 chose. Nothing raises. Claude did this unprompted.",
+        lesson="Parallel workers can't see each other, so the judge reviews the sections against "
+               "each other, and the fallback worker gets the sections that passed as context: "
+               "its redo builds on them instead of guessing again.",
+        faults={"worker-3": Fault("generic_output")},
+    ),
 ]}
 
 

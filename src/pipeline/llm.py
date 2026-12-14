@@ -9,11 +9,12 @@ Both expose the same three methods, so the graph never knows which one it is tal
 from __future__ import annotations
 
 import os
+import re
 import time
 from typing import Optional, Protocol
 
 from .faults import PermanentAgentError, TransientAgentError
-from .state import JudgeReport, Plan, ResultScore, SubTask, WorkerResult
+from .state import JudgeReport, Plan, ResultScore, Section, SubTask, WorkerResult
 
 
 class LLM(Protocol):
@@ -21,7 +22,8 @@ class LLM(Protocol):
 
     def plan(self, task: str) -> Plan: ...
 
-    def work(self, task: str, subtask: SubTask, feedback: Optional[str]) -> str: ...
+    def work(self, task: str, subtask: SubTask, feedback: Optional[str],
+             context: Optional[list[Section]] = None) -> str: ...
 
     def judge(self, task: str, subtasks: list[SubTask], results: list[WorkerResult]) -> JudgeReport: ...
 
@@ -31,6 +33,9 @@ class LLM(Protocol):
 # ---------------------------------------------------------------------------
 
 JUNK_MARKERS = ("lorem ipsum", "as an ai", "i cannot help")
+# Unfilled template slots such as "[Use Case A/B]", "[Tool X]", "[KPI 1]" or "[Insert date]".
+# Deliberately narrow, so citations like "[Gartner]" and markdown links don't match.
+PLACEHOLDER = re.compile(r"\[(?:Insert [^\]]+|(?:[A-Z][A-Za-z]* )+(?:[A-Z]|\d)(?:/(?:[A-Z]|\d))?)\]")
 
 
 def template_plan(task: str) -> Plan:
@@ -56,9 +61,14 @@ def rule_based_review(results: list[WorkerResult], good_score: int = 6) -> Judge
     scores = []
     for r in results:
         text = r["output"].lower()
+        slots = sorted(set(PLACEHOLDER.findall(r["output"])))
         if len(text) < 80 or any(m in text for m in JUNK_MARKERS):
             scores.append(ResultScore(subtask_id=r["subtask_id"], score=2,
                                       issues="Off-topic or non-answer; does not address the subtask."))
+        elif slots:
+            scores.append(ResultScore(subtask_id=r["subtask_id"], score=3,
+                                      issues=f"Unfilled template placeholders ({', '.join(slots)}): "
+                                             "generic text, not tied to the other sections."))
         else:
             scores.append(ResultScore(subtask_id=r["subtask_id"], score=good_score, issues=""))
     return JudgeReport(scores=scores, summary=f"Rule-checked {len(scores)} result(s).")
@@ -81,14 +91,17 @@ class StubLLM:
         time.sleep(self.latency / 4)
         return template_plan(task)
 
-    def work(self, task: str, subtask: SubTask, feedback: Optional[str]) -> str:
+    def work(self, task: str, subtask: SubTask, feedback: Optional[str],
+             context: Optional[list[Section]] = None) -> str:
         time.sleep(self.latency)
         redo = " (revised after judge feedback)" if feedback else ""
+        fits = (" It reuses the choices already made in: "
+                + ", ".join(c["title"] for c in context) + ".") if context else ""
         return (
             f"{subtask.title}{redo}: for '{task}', the three most important findings are "
             f"(1) scope the problem before buying tools, (2) measure a baseline so impact is provable, "
             f"and (3) start with one workflow and expand once it is stable. "
-            f"Each point is backed by the instructions: {subtask.instructions}"
+            f"Each point is backed by the instructions: {subtask.instructions}{fits}"
         )
 
     def judge(self, task: str, subtasks: list[SubTask], results: list[WorkerResult]) -> JudgeReport:
@@ -164,8 +177,16 @@ class ClaudeLLM:
             raise PermanentAgentError(f"planner returned {len(plan.subtasks)} subtasks, expected 3")
         return plan
 
-    def work(self, task: str, subtask: SubTask, feedback: Optional[str]) -> str:
+    def work(self, task: str, subtask: SubTask, feedback: Optional[str],
+             context: Optional[list[Section]] = None) -> str:
         prompt = f"Overall task: {task}\n\nYour subtask: {subtask.title}\n{subtask.instructions}"
+        if context:
+            sections = "\n\n".join(f'<section title="{c["title"]}">\n{c["output"]}\n</section>'
+                                    for c in context)
+            prompt += ("\n\nOther specialists already wrote these sections of the same answer, and "
+                       "they passed review. Yours must fit with them: reuse the use cases, tools, names "
+                       "and numbers they chose, don't contradict or repeat them, and don't leave "
+                       f"placeholders.\n\n{sections}")
         if feedback:
             prompt += f"\n\nA previous attempt was rejected. Feedback to address:\n{feedback}"
         response = self._call(
@@ -187,7 +208,12 @@ class ClaudeLLM:
         return self._parse(
             JudgeReport,
             system="You are a strict reviewer. Score each result 0-10 for how well it answers its "
-                   "subtask. Below 6 means it must be redone. List concrete issues.",
+                   "subtask AND fits with the other results. The results were written in parallel "
+                   "by specialists who could not see each other, so check them against each other: "
+                   "if a result ignores, contradicts or duplicates choices made in another (use "
+                   "cases, tools, numbers), or leaves template placeholders like [Tool X], lower its "
+                   "score and name the other section in its issues. Blame the result that deviates, "
+                   "not the one it deviates from. Below 6 means it must be redone. List concrete issues.",
             prompt=f"Overall task: {task}\n\n{blocks}",
             effort="medium",
         )

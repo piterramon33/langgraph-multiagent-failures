@@ -161,6 +161,64 @@ def test_naive_graph_crashes_when_judge_fails(llm):
     assert out.crashed and out.state is None
 
 
+# -- cross-section consistency ------------------------------------------------
+
+
+class SpyLLM(StubLLM):
+    """Records (subtask id, feedback, context) for every worker call that reaches the model."""
+
+    def __init__(self):
+        super().__init__(latency=0.05)
+        self.calls = []
+
+    def work(self, task, subtask, feedback, context=None):
+        self.calls.append((subtask.id, feedback, context))
+        return super().work(task, subtask, feedback, context)
+
+
+def test_generic_output_is_caught_and_redone_with_the_passed_sections_as_context():
+    spy = SpyLLM()
+    out = run_scenario(SCENARIOS["inconsistent"], spy, quiet=True)
+    assert out.decision == "approve"
+    assert out.state["verdict"]["round"] == 2
+    # The parallel workers got no context (worker-3's call was replaced by the fault).
+    parallel = [c for c in spy.calls if c[1] is None]
+    assert sorted(sid for sid, _, _ in parallel) == ["landscape", "risks"]
+    assert all(ctx is None for _, _, ctx in parallel)
+    # The redo got the judge's feedback and the two sections that passed, with their text.
+    [(sid, feedback, ctx)] = [c for c in spy.calls if c[1] is not None]
+    assert sid == "plan" and "Unfilled template placeholders" in feedback
+    assert [c["title"] for c in ctx] == ["Landscape research", "Risk analysis"]
+    assert all(len(c["output"]) > 80 for c in ctx)
+    plan = next(r for r in out.state["results"] if r["subtask_id"] == "plan")
+    assert plan["worker"] == "fallback-worker"
+    assert "reuses the choices already made in: Landscape research, Risk analysis" in plan["output"]
+
+
+def test_redo_context_holds_only_sections_that_passed():
+    spy = SpyLLM()
+    out = run_adhoc(spy, {"worker-2": Fault("permanent"), "worker-3": Fault("bad_output")})
+    redo = {sid: ctx for sid, fb, ctx in spy.calls if fb is not None}
+    assert set(redo) == {"risks", "plan"}
+    # Only 'landscape' passed. Neither redo sees the other, or the failed/junk text.
+    for ctx in redo.values():
+        assert [c["title"] for c in ctx] == ["Landscape research"]
+    assert out.decision == "approve"
+
+
+@pytest.mark.parametrize("text,flagged", [
+    ("Pilot [Use Case A/B] with [Tool X] and track [KPI 1]. " * 3, True),
+    ("Start on [Insert date] with the ops team and the existing TMS. " * 3, True),
+    ("Per [Gartner], route optimization cuts fuel 10-15%. See [the docs](https://x.y). " * 3, False),
+    ("Use route optimization (Samsara) and dock scheduling [phase 1]. " * 3, False),
+])
+def test_rule_check_flags_template_placeholders_only(text, flagged):
+    from pipeline.llm import rule_based_review
+    r = {"subtask_id": "s", "worker": "w", "status": "ok", "output": text, "error": None, "round": 1}
+    [score] = rule_based_review([r]).scores
+    assert (score.score < 6) is flagged
+
+
 # -- every scenario -----------------------------------------------------------
 
 

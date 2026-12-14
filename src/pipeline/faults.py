@@ -25,7 +25,9 @@ class PermanentAgentError(Exception):
     """Non-retryable failure (auth error, tool down, refusal, invalid request)."""
 
 
-FaultKind = Literal["transient", "permanent", "bad_output"]
+# bad_output: an obvious non-answer. generic_output: fluent text full of template
+# placeholders that ignores what the other workers chose. Neither one raises.
+FaultKind = Literal["transient", "permanent", "bad_output", "generic_output"]
 
 
 @dataclass

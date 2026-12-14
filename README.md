@@ -1,7 +1,7 @@
 # LangGraph multi-agent pipeline: what happens when one agent fails?
 
 A **planner** splits a task into three subtasks, **three workers** run them **in parallel**, and a
-**judge** reviews the output. The point of the repo is not the happy path. It runs ten
+**judge** reviews the output. The point of the repo is not the happy path. It runs eleven
 scenarios that break one agent in different ways (a worker, the planner or the judge) and
 shows, with timestamps and call counts, what LangGraph does in each case and which defense
 fixes it.
@@ -56,7 +56,7 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
 pip install -e ".[dev]"
 
-python -m pipeline                          # all 10 scenarios, offline stub LLM
+python -m pipeline                          # all 11 scenarios, offline stub LLM
 python -m pipeline --scenario judge_down    # just one
 python -m pipeline --scenario degraded --report   # also print the final report
 pytest                                      # behavior tests for every scenario
@@ -75,7 +75,7 @@ structured outputs (`messages.parse` + Pydantic) for the plan and the judge's sc
 `claude-opus-5-5` by default (`PIPELINE_MODEL` overrides it). Failures are still *injected* by
 the fault injector, so the scenarios behave the same with either backend.
 
-## The ten scenarios
+## The eleven scenarios
 
 | # | Scenario | What breaks | What LangGraph does | Defense shown | Final verdict |
 |---|----------|-------------|---------------------|---------------|---------------|
@@ -89,6 +89,7 @@ the fault injector, so the scenarios behave the same with either backend.
 | 8 | `retries_exhausted` | worker-2 is rate limited on *every* attempt | `RetryPolicy` gives up after 3 and would re-raise (= scenario 3) | the node counts its attempts and turns the last failure into a failure record; fallback worker covers it | approve |
 | 9 | `planner_down` | the planner's model call fails | nothing to degrade to: no plan, no work | built-in template plan; the report says the plan wasn't tailored | approve |
 | 10 | `judge_down` | the LLM judge fails every round (and worker-3 returns junk) | without a fallback, finished work is thrown away | rule-based checks still catch the junk and trigger the fallback worker, but the verdict is marked unreviewed | approve_unreviewed |
+| 11 | `inconsistent` | worker-3 writes a fluent plan full of placeholders (`[Tool X]`) that ignores the other sections | nothing - the graph thinks it worked | judge scores sections *against each other*; the fallback worker gets the sections that passed as context | approve |
 
 ### Real output: the crash scenario
 
@@ -122,18 +123,18 @@ The LLM judge is down for the whole run and worker-3 returns junk. Rule-based ch
 the junk, but they can't judge quality, so the run ends `APPROVE_UNREVIEWED`, not `APPROVE`:
 
 ```
-  0.90s  judge            round 1: 3/3 usable results
-  0.90s  judge            FAIL (permanent) judge: model API unavailable (simulated) -> falling back to rule-based checks; the verdict will be marked UNREVIEWED
-  0.90s  judge            'plan' scored 2/10 -> Off-topic or non-answer; does not address the subtask.
-  0.90s  judge            verdict: REVISE - Sending ['plan'] to the fallback worker (round 2).
-  0.91s  fallback-worker  start 'plan' (attempt 1)
-  1.43s  fallback-worker  done 'plan' (422 chars)
-  1.43s  judge            round 2: 3/3 usable results
-  1.44s  judge            FAIL (permanent) judge: model API unavailable (simulated) -> falling back to rule-based checks; the verdict will be marked UNREVIEWED
-  1.44s  judge            verdict: APPROVE_UNREVIEWED - All subtasks passed automatic checks, but the LLM judge was down: quality was NOT reviewed.
+  0.91s  judge            round 1: 3/3 usable results
+  0.91s  judge            FAIL (permanent) judge: model API unavailable (simulated) -> falling back to rule-based checks; the verdict will be marked UNREVIEWED
+  0.91s  judge            'plan' scored 2/10 -> Off-topic or non-answer; does not address the subtask.
+  0.91s  judge            verdict: REVISE - Sending ['plan'] to the fallback worker (round 2).
+  0.92s  fallback-worker  start 'plan' (attempt 1, given 2 passed section(s) as context)
+  1.45s  fallback-worker  done 'plan' (496 chars)
+  1.45s  judge            round 2: 3/3 usable results
+  1.45s  judge            FAIL (permanent) judge: model API unavailable (simulated) -> falling back to rule-based checks; the verdict will be marked UNREVIEWED
+  1.45s  judge            verdict: APPROVE_UNREVIEWED - All subtasks passed automatic checks, but the LLM judge was down: quality was NOT reviewed.
 ```
 
-### Real output: summary of all ten
+### Real output: summary of all eleven
 
 ```
 scenario           crashed?        final verdict       calls per agent
@@ -147,6 +148,7 @@ reject             no              reject              planner=1, worker-1=1, wo
 retries_exhausted  no              approve             planner=1, worker-1=1, worker-2=3, worker-3=1, fallback-worker=1, judge=2
 planner_down       no              approve             planner=1, worker-1=1, worker-2=1, worker-3=1, judge=1
 judge_down         no              approve_unreviewed  planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=1, judge=2
+inconsistent       no              approve             planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=1, judge=2
 ```
 
 The call counts are the proof: retries and resumes touch only the agent that failed. In `crash`,
@@ -210,8 +212,52 @@ reject      no              reject            fallback-worker=2, worker-1=1, wor
 
 That is scenario 5 (silent bad output) happening for real. The workers can't see each other's
 output while they run in parallel, so one of them wrote a generic template. Nothing raised; only
-the judge caught it. In `bad_output`, the judge scored the injected junk 0/10 ("a refusal plus
+the judge caught it. Scenario 11 (`inconsistent`) now reproduces it on purpose, and the pipeline
+has a fix for it (next section). In `bad_output`, the judge scored the injected junk 0/10 ("a refusal plus
 lorem ipsum placeholder text").
+
+### Real output: Claude on scenario 11, the consistency fix
+
+Two changes target the root cause, which is that parallel workers can't see each other:
+
+- The **judge scores the sections against each other**, not one by one. A section that ignores,
+  contradicts or duplicates another one's choices, or leaves `[Tool X]`-style placeholders,
+  loses points, and the judge names what it ignored.
+- The **fallback worker gets the sections that passed as context**, so its redo builds on
+  them instead of guessing again. (Without the LLM judge, a rule-based placeholder check covers
+  the obvious cases.)
+
+`python -m pipeline --llm claude --scenario inconsistent`. worker-3's template is injected;
+everything else is Claude:
+
+```
+ 19.91s  judge            round 1: 3/3 usable results
+ 29.15s  judge            'change_management_rollout' scored 1/10 -> This is an unfilled template with placeholders:
+                          [Use Case A], [Tool X], [Use Case B/C], [KPI 1], [KPI 2]. It ignores use_case_assessment's
+                          choice to run document processing and the shipment-status agent in parallel over 90 days
+                          and then quote drafting. It ignores tech_vendor_security's tools (n8n, Rossum/Nanonets,
+                          Copilot for 10-15 power users) and its human-approval rules. ...
+ 29.16s  judge            verdict: REVISE - Sending ['change_management_rollout'] to the fallback worker (round 2).
+ 29.16s  fallback-worker  start 'change_management_rollout' (attempt 1, given 2 passed section(s) as context)
+ 40.49s  fallback-worker  done 'change_management_rollout' (1776 chars)
+ 56.39s  judge            verdict: APPROVE - All subtasks passed review.
+
+final verdict: APPROVE after 2 judge round(s); scores={'use_case_assessment': 8, 'tech_vendor_security': 8, 'change_management_rollout': 8}
+```
+
+The redone section is built on the other two. Its timeline runs "document processing and the
+shipment-status agent in parallel" for 0-3 months, then adds quote drafting. It rolls out
+"Copilot to 12 power users", and it gives the operations manager ownership of "the n8n
+workflows". It scored 8/10. The redo in the unscripted happy-path run above, which had no
+context, scored 7.
+
+With the stricter judge, a fresh `happy` run on Claude still passed in one round (7 / 6 / 6).
+
+**An outage we didn't plan.** The first attempt at this run hit a real network blip: for about
+a minute every API call timed out while connecting. The pipeline did what it is built to do.
+Every role retried 3 times and then fell back: a template plan, failure records, and rule-based
+checks (which still flagged the placeholders). The fallback worker's 9 attempts failed too, so
+the run ended `REJECT - Only 0/3 usable results`, not with a crash or a fake approval.
 
 ### Real output: Claude on scenarios 8-10
 
@@ -271,6 +317,9 @@ Two things are only visible with a real model:
 6. **Cap retries, then fall back.** `RetryPolicy` re-raises after its last attempt, which turns a
    long rate-limit outage into a crash. Each node knows its attempt number and turns the final
    transient failure into the same fallback a permanent error gets (scenario 8).
+7. **Parallel agents need a consistency check.** Workers that run in parallel can't see each
+   other, so each section can be fine on its own and still not fit the others. Review the
+   sections against each other, and give any redo the sections that passed (scenario 11).
 
 ## Layout
 
@@ -282,7 +331,7 @@ src/pipeline/
                 model-free fallbacks: template_plan, rule_based_review
   agents.py     planner, worker, judge, routing; one retry-then-fall-back rule; Resilience switches
   graph.py      StateGraph wiring, Send fan-out, RetryPolicy on every node, InMemorySaver
-  scenarios.py  the ten scenarios and the runner (crash -> inspect -> fix -> resume)
+  scenarios.py  the eleven scenarios and the runner (crash -> inspect -> fix -> resume)
   trace.py      timestamped event log
   __main__.py   CLI
 tests/test_scenarios.py
@@ -296,7 +345,7 @@ tests/test_scenarios.py
 - The naive graph (`Resilience(retry=False, isolate=False, recover=False)`) is kept on purpose for
   scenario 3. With it, a planner or judge failure crashes the run too; the tests cover both.
 - With Claude, each scenario takes roughly 30-90 s and a handful of model calls; the judge is the
-  slowest step. With the stub, all ten run in about 15 s.
+  slowest step. With the stub, all eleven run in about 15 s.
 - On Windows, clone to a short path (e.g. `C:\code\...`). Deep folders can exceed the 260-char
   path limit when pip unpacks native packages.
 - Tested with: Python 3.12 / 3.13, langgraph 1.2.25, langgraph-checkpoint 4.3.2,
