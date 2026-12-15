@@ -353,6 +353,78 @@ def test_usage_is_still_attributed_when_calls_run_under_a_deadline():
     assert {a: u.calls for a, u in out.usage.items()} == ONE_EACH
 
 
+# -- a person decides -----------------------------------------------------------
+
+
+def run_human(llm, answers):
+    from dataclasses import replace
+    return run_scenario(replace(SCENARIOS["human"], human_answers=answers), llm, quiet=True)
+
+
+def test_retry_answer_reruns_only_the_gaps_and_the_judge_approves(llm):
+    out = run_human(llm, ["retry"])
+    assert out.answers == ["retry"] and not out.paused
+    assert out.decision == "approve" and out.state["verdict"]["decided_by"] == "judge"
+    assert out.calls["worker-3"] == 1  # the good section was not redone
+    assert out.calls["fallback-worker"] == 4  # 2 gaps x (failed round 2 + retried round 3)
+    assert out.calls["judge"] == 3
+
+
+def test_accept_answer_ships_the_gaps_labelled_as_a_human_decision(llm):
+    out = run_human(llm, ["accept"])
+    v = out.state["verdict"]
+    assert v["decision"] == "approve_degraded" and v["decided_by"] == "human"
+    assert sorted(v["missing"]) == ["landscape", "risks"]
+    assert "A person accepted the gaps" in out.state["final_report"]
+    assert out.calls["fallback-worker"] == 2  # no extra work
+
+
+def test_cancel_answer_rejects_and_says_who_decided(llm):
+    out = run_human(llm, ["cancel"])
+    v = out.state["verdict"]
+    assert v["decision"] == "reject" and v["decided_by"] == "human"
+    assert v["summary"].startswith("Cancelled by a person")
+
+
+def test_an_unclear_answer_is_asked_again_not_guessed(llm):
+    out = run_human(llm, ["maybe", "cancel"])
+    assert out.answers == ["maybe", "cancel"]
+    pauses = [e for e in out.events if e.message.startswith("PAUSED")]
+    assert len(pauses) == 2 and "'maybe' is not one of" in pauses[1].message
+    assert out.state["verdict"]["decision"] == "reject"
+
+
+def test_without_an_answer_the_run_stays_paused_and_can_be_resumed_later(llm):
+    import uuid
+    from langgraph.types import Command
+    from pipeline.agents import Deps
+    from pipeline.faults import FaultInjector
+    from pipeline.graph import build_graph
+    from pipeline.trace import Tracer
+
+    out = run_human(llm, [])
+    assert out.paused and out.answers == []
+    assert out.state["verdict"]["decided_by"] == "judge"  # nothing decided yet
+
+    # Same thing by hand: the pause survives in the checkpoint until someone answers.
+    sc = SCENARIOS["human"]
+    graph = build_graph(Deps(llm=llm, faults=FaultInjector(faults=dict(sc.faults)),
+                             trace=Tracer(quiet=True), resilience=sc.resilience))
+    cfg = {"configurable": {"thread_id": uuid.uuid4().hex}}
+    graph.invoke({"task": "t"}, cfg)
+    snap = graph.get_state(cfg)
+    assert snap.next == ("human_review",)
+    assert set(snap.tasks[0].interrupts[0].value["options"]) == {"retry", "accept", "cancel"}
+    final = graph.invoke(Command(resume="accept"), cfg)
+    assert final["verdict"]["decision"] == "approve_degraded"
+    assert graph.get_state(cfg).next == ()
+
+
+def test_reject_without_human_review_ends_without_pausing(llm):
+    out = run("reject", llm)
+    assert out.decision == "reject" and not out.paused and out.answers == []
+
+
 # -- LangGraph Studio graphs ---------------------------------------------------
 
 

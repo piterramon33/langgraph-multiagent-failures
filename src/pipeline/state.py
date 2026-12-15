@@ -53,6 +53,7 @@ class WorkerResult(TypedDict):
 class Verdict(TypedDict):
     decision: Literal["approve", "approve_unreviewed", "revise", "approve_degraded", "reject"]
     reviewed_by: Literal["llm", "rules"]  # "rules" = LLM judge was down, only automatic checks ran
+    decided_by: Literal["judge", "human"]  # "human" = a person overrode or confirmed the judge
     round: int
     scores: dict[str, int]
     missing: list[str]  # subtask ids with no result at all (every attempt failed)

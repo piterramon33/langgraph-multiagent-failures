@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import sys
 
 from rich.console import Console
@@ -66,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--task", default=DEFAULT_TASK)
     p.add_argument("--latency", type=float, default=0.5, help="stub worker latency in seconds")
     p.add_argument("--report", action="store_true", help="print the final report of each run")
+    p.add_argument("--human", choices=["retry", "accept", "cancel"],
+                   help="your answer when a run pauses for a person (scenario 'human')")
     args = p.parse_args(argv)
 
     # Plain ASCII-safe output even on legacy Windows consoles.
@@ -79,6 +82,8 @@ def main(argv: list[str] | None = None) -> int:
     outcomes = []
     for i, key in enumerate(keys, 1):
         sc = SCENARIOS[key]
+        if args.human and sc.human_answers:
+            sc = replace(sc, human_answers=[args.human])
         console.rule(f"[bold]{i}/{len(keys)}  {sc.title}[/bold]  ({key})")
         console.print(f"[italic]{sc.story}[/italic]\n")
         out = run_scenario(sc, llm, task=args.task, console=console)
@@ -92,7 +97,8 @@ def main(argv: list[str] | None = None) -> int:
         for col in cols + (["tokens", "est. cost"] if paid else []):
             t.add_column(col)
         for o in outcomes:
-            row = [o.scenario.key, "yes -> resumed" if o.crashed else "no", o.decision or "-",
+            stopped = "yes -> resumed" if o.crashed else (f"paused -> {', '.join(o.answers)}" if o.answers else "no")
+            row = [o.scenario.key, stopped, o.decision or "-",
                    fmt_calls(o.calls), f"{o.elapsed:.2f}s"]
             if paid:
                 u = total(o.usage)

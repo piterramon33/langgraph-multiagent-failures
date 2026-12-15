@@ -18,7 +18,7 @@ from typing import Optional
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END
-from langgraph.types import Send
+from langgraph.types import Send, interrupt
 
 from .faults import AgentTimeoutError, FaultInjector, TransientAgentError
 from .llm import LLM, rule_based_review, template_plan
@@ -50,6 +50,7 @@ class Resilience:
     max_rounds: int = 2  # judge rounds (1 = no recovery round)
     pass_score: int = 6  # judge score below this means "redo"
     min_usable: int = 2  # fewest good results for a degraded-but-accepted answer
+    human_review: bool = False  # pause for a person instead of ending on approve_degraded / reject
     # Deadline for one worker call, in seconds. None = wait as long as it takes: a hung worker
     # then holds up its whole superstep, because the judge only runs once every branch is done.
     # A backend can raise it (``LLM.min_timeout``): real model calls are slower than the stub.
@@ -270,7 +271,7 @@ def make_nodes(d: Deps):
         }[decision]
         trace("judge", f"verdict: {decision.upper()} - {summary}")
 
-        verdict = Verdict(decision=decision, reviewed_by=reviewed_by, round=rnd, scores=scores,
+        verdict = Verdict(decision=decision, reviewed_by=reviewed_by, decided_by="judge", round=rnd, scores=scores,
                           missing=missing, below_bar=below_bar, redo=redo if decision == "revise" else [], notes=notes,
                           summary=summary)
         update: dict = {"verdict": verdict}
@@ -280,10 +281,8 @@ def make_nodes(d: Deps):
             update["final_report"] = build_report(state, results, verdict)
         return update
 
-    def route_after_judge(state: PipelineState):
+    def redo_sends(state: PipelineState) -> list[Send]:
         v = state["verdict"]
-        if v["decision"] != "revise":
-            return END
         by_id = {s.id: s for s in state["subtasks"]}
         results = {r["subtask_id"]: r for r in state.get("results", [])}
         # The parallel workers couldn't see each other. The redo can: hand it every section
@@ -298,7 +297,63 @@ def make_nodes(d: Deps):
             for sid in v["redo"]
         ]
 
-    return planner, fan_out, run_worker, judge, route_after_judge
+    def route_after_judge(state: PipelineState):
+        v = state["verdict"]
+        if v["decision"] == "revise":
+            return redo_sends(state)
+        if res.human_review and v["decision"] in ("approve_degraded", "reject"):
+            return "human_review"  # shipping less than the full answer: a person decides
+        return END
+
+    # -- human review ----------------------------------------------------------
+    OPTIONS = {
+        "retry": "send the gaps to the fallback worker once more",
+        "accept": "ship what we have, with the gaps flagged",
+        "cancel": "ship nothing",
+    }
+
+    def human_review(state: PipelineState) -> dict:
+        """Pause the run and let a person decide. ``interrupt`` saves the run in the checkpoint
+        and returns control to the caller; the run continues when someone answers with
+        ``Command(resume="retry" | "accept" | "cancel")``. On resume LangGraph re-runs this node
+        from the top and ``interrupt`` returns the answer, so nothing before it has side effects."""
+        v = state["verdict"]
+        gaps = v["missing"] + v["below_bar"]
+        question = {
+            "question": f"The judge says {v['decision'].upper()}: {v['summary']} What should happen?",
+            "gaps": gaps,
+            "scores": v["scores"],
+            "options": OPTIONS,
+        }
+        answer = interrupt(question)
+        action = str(answer.get("action") if isinstance(answer, dict) else answer).strip().lower()
+        while action not in OPTIONS:  # an unclear answer is asked again, never guessed
+            answer = interrupt({**question, "question": f"{answer!r} is not one of {list(OPTIONS)}. "
+                                                        + question["question"]})
+            action = str(answer.get("action") if isinstance(answer, dict) else answer).strip().lower()
+
+        results = {r["subtask_id"]: r for r in state.get("results", [])}
+        if action == "retry":
+            rnd = state["round"] + 1
+            trace("human", f"RETRY -> sending {gaps} to the fallback worker (round {rnd})")
+            return {"round": rnd, "verdict": Verdict(**{**v, "decision": "revise", "decided_by": "human",
+                                                       "redo": gaps, "missing": [], "below_bar": [],
+                                                       "summary": f"A person asked to retry {gaps}."})}
+        if action == "accept":
+            verdict = Verdict(**{**v, "decision": "approve_degraded", "decided_by": "human",
+                                 "summary": f"A person accepted the gaps ({gaps}). "
+                                            f"The judge had said: {v['decision'].upper()} - {v['summary']}"})
+        else:
+            verdict = Verdict(**{**v, "decision": "reject", "decided_by": "human",
+                                 "summary": f"Cancelled by a person. The judge had said: "
+                                            f"{v['decision'].upper()} - {v['summary']}"})
+        trace("human", f"{action.upper()} -> verdict: {verdict['decision'].upper()}")
+        return {"verdict": verdict, "final_report": build_report(state, results, verdict)}
+
+    def route_after_human(state: PipelineState):
+        return redo_sends(state) if state["verdict"]["decision"] == "revise" else END
+
+    return planner, fan_out, run_worker, judge, route_after_judge, human_review, route_after_human
 
 
 def build_report(state: PipelineState, results: dict, v: Verdict) -> str:

@@ -7,6 +7,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
+from langgraph.types import Command
 from rich.console import Console
 
 from .agents import Deps, Resilience
@@ -30,6 +31,7 @@ class Scenario:
     faults: dict[str, Fault] = field(default_factory=dict)
     resilience: Resilience = field(default_factory=Resilience)
     fix_and_resume: Optional[str] = None  # agent to "repair" before resuming a crashed run
+    human_answers: list[str] = field(default_factory=list)  # scripted answers to human_review pauses
     expect: str = "approve"
 
 
@@ -139,6 +141,20 @@ SCENARIOS: dict[str, Scenario] = {s.key: s for s in [
         faults={"worker-3": Fault("hang")},
         resilience=Resilience(worker_timeout=2.0),
     ),
+    Scenario(
+        key="human",
+        title="Judge would reject -> pause for a person -> retry",
+        story="worker-1 and worker-2 fail, and so does the fallback's first attempt: 1 of 3 usable, "
+              "so the judge would reject. Instead the run pauses with interrupt() and asks a "
+              "person: retry, accept or cancel. The scripted answer is 'retry'.",
+        lesson="Shipping less than asked, or nothing, is a business call, not the model's. "
+               "interrupt() saves the run in the checkpoint and waits; the answer resumes it on "
+               "the same thread, and only the gaps run again.",
+        faults={"worker-1": Fault("permanent"), "worker-2": Fault("permanent"),
+                "fallback-worker": Fault("permanent", times=1)},
+        resilience=Resilience(human_review=True),
+        human_answers=["retry"],
+    ),
 ]}
 
 
@@ -153,6 +169,8 @@ class Outcome:
     crash_error: Optional[str] = None
     tasks_at_crash: list[tuple[str, str]] = field(default_factory=list)  # (task name, status)
     usage: dict[str, AgentUsage] = field(default_factory=dict)  # real model calls only
+    answers: list[str] = field(default_factory=list)  # what the person answered, in order
+    paused: bool = False  # still waiting for a person when the run returned
 
     @property
     def decision(self) -> Optional[str]:
@@ -194,5 +212,26 @@ def run_scenario(sc: Scenario, llm: LLM, task: str = DEFAULT_TASK,
         tracer("operator", f"backend for {sc.fix_and_resume} fixed -> graph.invoke(None, same thread) to resume")
         state = graph.invoke(None, config)
 
+    state, answers, paused = answer_pauses(graph, config, state, sc.human_answers, tracer)
     return Outcome(sc, state, dict(faults.calls), time.perf_counter() - t0, tracer.events,
-                   crashed, crash_error, tasks_at_crash, meter.snapshot())
+                   crashed, crash_error, tasks_at_crash, meter.snapshot(), answers, paused)
+
+
+def answer_pauses(graph, config, state, scripted: list[str], tracer: Tracer):
+    """While the run is paused at interrupt(), give it the next scripted answer.
+
+    With no answer left the run stays paused in the checkpoint: a person can still resume it
+    later with ``graph.invoke(Command(resume=...), same config)``."""
+    todo, given = list(scripted), []
+    while True:
+        pending = [i for t in graph.get_state(config).tasks for i in t.interrupts]
+        if not pending:
+            return state, given, False
+        tracer("runtime", f"PAUSED, waiting for a person: {pending[0].value['question']}")
+        if not todo:
+            tracer("runtime", "no answer given -> the run stays paused in the checkpoint")
+            return state, given, True
+        answer = todo.pop(0)
+        given.append(answer)
+        tracer("human", f"answers {answer!r} -> graph.invoke(Command(resume={answer!r}), same thread)")
+        state = graph.invoke(Command(resume=answer), config)

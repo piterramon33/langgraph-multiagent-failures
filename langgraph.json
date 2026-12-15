@@ -14,6 +14,7 @@
     "planner_down": "./src/pipeline/studio.py:planner_down",
     "judge_down": "./src/pipeline/studio.py:judge_down",
     "inconsistent": "./src/pipeline/studio.py:inconsistent",
-    "hung": "./src/pipeline/studio.py:hung"
+    "hung": "./src/pipeline/studio.py:hung",
+    "human": "./src/pipeline/studio.py:human"
   }
 }

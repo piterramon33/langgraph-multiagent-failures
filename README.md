@@ -1,7 +1,7 @@
 # LangGraph multi-agent pipeline: what happens when one agent fails?
 
 A **planner** splits a task into three subtasks, **three workers** run them **in parallel**, and a
-**judge** reviews the output. The point of the repo is not the happy path. It runs twelve
+**judge** reviews the output. The point of the repo is not the happy path. It runs thirteen
 scenarios that break one agent in different ways (a worker, the planner or the judge) and
 shows, with timestamps and call counts, what LangGraph does in each case and which defense
 fixes it.
@@ -28,7 +28,7 @@ fixes it.
 
 The compiled graph, as LangGraph draws it (`graph.get_graph().draw_mermaid()`). Dashed edges
 are conditional: `planner -.-> worker` is the `Send` fan-out, `judge -.-> fallback_worker` is the
-recovery round.
+recovery round, and `human_review` is the pause for a person (scenario 13).
 
 ```mermaid
 graph TD;
@@ -37,11 +37,15 @@ graph TD;
 	worker(worker)
 	fallback_worker(fallback_worker)
 	judge(judge)
+	human_review(human_review)
 	__end__([<p>__end__</p>]):::last
 	__start__ --> planner;
 	fallback_worker --> judge;
+	human_review -.-> __end__;
+	human_review -.-> fallback_worker;
 	judge -.-> __end__;
 	judge -.-> fallback_worker;
+	judge -.-> human_review;
 	planner -.-> worker;
 	worker --> judge;
 	classDef default fill:#f2f0ff,line-height:1.2
@@ -56,9 +60,10 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
 pip install -e ".[dev]"
 
-python -m pipeline                          # all 12 scenarios, offline stub LLM
+python -m pipeline                          # all 13 scenarios, offline stub LLM
 python -m pipeline --scenario judge_down    # just one
 python -m pipeline --scenario degraded --report   # also print the final report
+python -m pipeline --scenario human --human accept  # answer the pause yourself
 pytest                                      # behavior tests for every scenario
 ```
 
@@ -77,7 +82,7 @@ the fault injector, so the scenarios behave the same with either backend.
 
 ### Watch it in LangGraph Studio
 
-`langgraph.json` registers each of the twelve scenarios as its own graph, so you can watch the
+`langgraph.json` registers each of the thirteen scenarios as its own graph, so you can watch the
 planner fan out to three workers, see a worker fail, and follow the recovery round step by step:
 
 ```bash
@@ -96,14 +101,17 @@ for example `{"task": "Plan an AI rollout for a 40-person firm"}`. Notes:
   it left. The server cancels the other two workers as soon as worker-2 fails (`CancelledError`),
   where the CLI lets them finish and then throws their results away; either way nothing from
   that step is saved. Studio has no "fix the backend" step, so the resume is shown by the CLI.
+- `human` is the one to try in Studio: the run stops at `human_review` and shows the judge's
+  question with the options `retry`, `accept` and `cancel`. Answer it there to resume the run.
 - The server takes its own persistence, so these graphs compile without the `InMemorySaver`
   the CLI uses.
 
-Checked locally with `langgraph dev` (langgraph-api 0.20.3), before `hung` was added: all eleven graphs load; `recover`,
-`transient` (twice), and `judge_down` end `approve`, `approve` and `approve_unreviewed`; `crash`
-stops with worker-2's `PermanentAgentError`.
+Checked locally with `langgraph dev` (langgraph-api 0.20.3): all thirteen graphs load; `recover`,
+`transient` (twice), `judge_down` and `hung` end `approve`, `approve`, `approve_unreviewed` and
+`approve`; `crash` stops with worker-2's `PermanentAgentError`; `human` pauses at `human_review`,
+and resuming it with `retry` gives `approve`, with `accept` gives `approve_degraded`.
 
-## The twelve scenarios
+## The thirteen scenarios
 
 | # | Scenario | What breaks | What LangGraph does | Defense shown | Final verdict |
 |---|----------|-------------|---------------------|---------------|---------------|
@@ -119,6 +127,7 @@ stops with worker-2's `PermanentAgentError`.
 | 10 | `judge_down` | the LLM judge fails every round (and worker-3 returns junk) | without a fallback, finished work is thrown away | rule-based checks still catch the junk and trigger the fallback worker, but the verdict is marked unreviewed | approve_unreviewed |
 | 11 | `inconsistent` | worker-3 writes a fluent plan full of placeholders (`[Tool X]`) that ignores the other sections | nothing - the graph thinks it worked | judge scores sections *against each other*; the fallback worker gets the sections that passed as context | approve |
 | 12 | `hung` | worker-3's call never returns: no error, no answer | nothing raises, so the judge (which runs only after every branch) would wait forever | a 2 s deadline per worker call turns the hang into a timeout: retried, then the fallback worker covers it | approve |
+| 13 | `human` | 2 of 3 workers and the fallback's first try fail, so the judge would reject | without a person in the loop the run just ends with `reject` | `interrupt()` pauses the run in the checkpoint and asks a person: retry, accept or cancel; the answer resumes it with `Command(resume=...)` | approve (after `retry`) |
 
 ### Real output: the crash scenario
 
@@ -189,7 +198,32 @@ would wait for worker-3 forever; with one, each attempt is abandoned after 2 s:
 Note the price of retrying a hang: three attempts at 2 s each is 6 s of waiting before the
 fallback starts. A deadline is per attempt, so the worst case is attempts x deadline.
 
-### Real output: summary of all twelve
+### Real output: the human scenario
+
+`python -m pipeline --scenario human`. Two workers are down and the fallback fails its first
+try, so after round 2 the judge says REJECT. With `Resilience(human_review=True)` the run doesn't
+end there: it pauses, and the person's answer decides what happens next.
+
+```
+  1.41s  judge            round 2: 1/3 usable results; failed: ['landscape', 'risks']
+  1.58s  judge            verdict: REJECT - Only 1/3 usable results; below the minimum of 2.
+  1.64s  runtime          PAUSED, waiting for a person: The judge says REJECT: Only 1/3 usable results; below the minimum of 2. What should happen?
+  1.66s  human            answers 'retry' -> graph.invoke(Command(resume='retry'), same thread)
+  1.73s  human            RETRY -> sending ['landscape', 'risks'] to the fallback worker (round 3)
+  1.78s  fallback-worker  start 'landscape' (attempt 2, given 1 passed section(s) as context)
+  1.78s  fallback-worker  start 'risks' (attempt 2, given 1 passed section(s) as context)
+  2.32s  fallback-worker  done 'landscape' (499 chars)
+  2.35s  judge            round 3: 3/3 usable results
+  2.53s  judge            verdict: APPROVE - All subtasks passed review.
+```
+
+With `--human accept` the run ships the one good section as `APPROVE_DEGRADED`, and the
+verdict says a person accepted the gaps; with `--human cancel` it ends `REJECT`, again saying
+who decided (`decided_by: "human"` in the verdict). An answer that isn't one of the three is
+asked again, never guessed. With no answer at all the run simply stays paused in the
+checkpoint: anyone can resume it later with `graph.invoke(Command(resume="accept"), config)`.
+
+### Real output: summary of all thirteen
 
 ```
 scenario           crashed?        final verdict       calls per agent
@@ -205,6 +239,7 @@ planner_down       no              approve             planner=1, worker-1=1, wo
 judge_down         no              approve_unreviewed  planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=1, judge=2
 inconsistent       no              approve             planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=1, judge=2
 hung               no              approve             planner=1, worker-1=1, worker-2=1, worker-3=3, fallback-worker=1, judge=2
+human              paused -> retry  approve             planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=4, judge=3
 ```
 
 The call counts are the proof: retries and resumes touch only the agent that failed. In `crash`,
@@ -446,6 +481,11 @@ Two things are only visible with a real model:
    retries and error handling never fire, and the judge can't start until every parallel branch
    is done. A per-call deadline (`Resilience.worker_timeout`) turns the hang into a timeout that
    the existing retry-then-fall-back rule handles. Budget for attempts x deadline (scenario 12).
+9. **Let a person make the business call.** Whether to ship a partial answer, or nothing, is not
+   the model's decision. `interrupt()` pauses the run in the checkpoint, so it costs nothing
+   while it waits and survives for as long as the checkpoint does; `Command(resume=...)` on the
+   same thread continues it, and a "retry" re-runs only the gaps. The verdict records who
+   decided, so a human override is never mistaken for the judge's verdict (scenario 13).
 
 ## Layout
 
@@ -457,7 +497,7 @@ src/pipeline/
                 model-free fallbacks: template_plan, rule_based_review
   agents.py     planner, worker, judge, routing; one retry-then-fall-back rule; Resilience switches
   graph.py      StateGraph wiring, Send fan-out, RetryPolicy on every node, InMemorySaver
-  scenarios.py  the twelve scenarios and the runner (crash -> inspect -> fix -> resume)
+  scenarios.py  the thirteen scenarios and the runner (crash -> resume, pause -> answer)
   studio.py     one graph per scenario for LangGraph Studio / `langgraph dev`
   trace.py      timestamped event log
   usage.py      tokens and estimated cost per agent (list prices, fallback attempts priced per model)
@@ -474,7 +514,7 @@ langgraph.json  registers the Studio graphs
 - The naive graph (`Resilience(retry=False, isolate=False, recover=False)`) is kept on purpose for
   scenario 3. With it, a planner or judge failure crashes the run too; the tests cover both.
 - With Claude, each scenario takes roughly 30-90 s and a handful of model calls; the judge is the
-  slowest step. With the stub, all twelve run in about 20 s.
+  slowest step. With the stub, all thirteen run in about 22 s.
 - The worker deadline runs the call in a daemon thread and stops waiting when time is up.
   Python can't kill a thread, so the late call is *abandoned*: the simulated hang stops, but a
   real HTTP request would finish (and be billed) in the background. With Claude the 2 s demo
