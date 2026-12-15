@@ -11,7 +11,8 @@ from rich.panel import Panel
 from rich.table import Table
 
 from .llm import make_llm
-from .scenarios import DEFAULT_TASK, SCENARIOS, Outcome, run_scenario
+from .graph import sqlite_checkpointer
+from .scenarios import DEFAULT_TASK, SCENARIOS, Outcome, resume_run, run_scenario
 from .usage import AgentUsage, total
 
 
@@ -51,11 +52,23 @@ def show(console: Console, out: Outcome, show_report: bool) -> None:
     if v:
         color = {"approve": "green", "approve_unreviewed": "yellow", "approve_degraded": "yellow",
                  "reject": "red"}.get(v["decision"], "white")
-        console.print(f"[bold]final verdict:[/bold] [{color}]{v['decision'].upper()}[/{color}] "
+        label = "judge's verdict so far (paused, a person decides)" if out.paused else "final verdict"
+        console.print(f"[bold]{label}:[/bold] [{color}]{v['decision'].upper()}[/{color}] "
                       f"after {v['round']} judge round(s); scores={v['scores']}")
     console.print(f"[bold]lesson:[/bold] {sc.lesson}")
     if show_report and out.state and out.state.get("final_report"):
         console.print(Panel(out.state["final_report"], title="final report", expand=False))
+
+
+def hint(console: Console, out: Outcome, db: str | None) -> None:
+    """After a run left in the checkpoint file, print the command that picks it up."""
+    if not db or not (out.stopped or out.paused):
+        return
+    cmd = f"python -m pipeline --db {db} --resume {out.thread_id}"
+    if out.paused:
+        cmd += " --human retry   (or accept / cancel)"
+    why = "waiting for a person" if out.paused else "stopped by the crash"
+    console.print(f"[bold]saved in {db}, {why}.[/bold] Resume it from any new process with:\n  {cmd}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -69,7 +82,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--report", action="store_true", help="print the final report of each run")
     p.add_argument("--human", choices=["retry", "accept", "cancel"],
                    help="your answer when a run pauses for a person (scenario 'human')")
+    p.add_argument("--db", help="keep checkpoints in this SQLite file: a crashed or paused run is "
+                                "left there, to be resumed by another process with --resume")
+    p.add_argument("--resume", metavar="RUN_ID", help="resume a run saved with --db (needs --db)")
     args = p.parse_args(argv)
+    if args.resume and not args.db:
+        p.error("--resume needs --db, the file the run was saved in")
 
     # Plain ASCII-safe output even on legacy Windows consoles.
     if hasattr(sys.stdout, "reconfigure"):
@@ -77,6 +95,18 @@ def main(argv: list[str] | None = None) -> int:
     console = Console()
     llm = make_llm(args.llm, latency=args.latency)
     console.print(f"[dim]LLM backend: {llm.name}[/dim]")
+
+    checkpointer = sqlite_checkpointer(args.db) if args.db else None
+    if args.resume:
+        console.rule(f"[bold]resume {args.resume}[/bold]  (new process, checkpoints from {args.db})")
+        try:
+            out = resume_run(args.resume, llm, checkpointer, answer=args.human, console=console)
+        except ValueError as e:
+            console.print(f"[red]{e}[/red]")
+            return 2
+        show(console, out, args.report)
+        hint(console, out, args.db)
+        return 0
 
     keys = list(SCENARIOS) if args.scenario == "all" else [args.scenario]
     outcomes = []
@@ -86,8 +116,13 @@ def main(argv: list[str] | None = None) -> int:
             sc = replace(sc, human_answers=[args.human])
         console.rule(f"[bold]{i}/{len(keys)}  {sc.title}[/bold]  ({key})")
         console.print(f"[italic]{sc.story}[/italic]\n")
-        out = run_scenario(sc, llm, task=args.task, console=console)
+        if checkpointer is None:
+            out = run_scenario(sc, llm, task=args.task, console=console)
+        else:  # leave crashes and pauses in the file, for another process to resume
+            out = run_scenario(sc, llm, task=args.task, console=console, checkpointer=checkpointer,
+                               answers=[args.human] if args.human else [], resume_after_crash=False)
         show(console, out, args.report)
+        hint(console, out, args.db)
         outcomes.append(out)
 
     if len(outcomes) > 1:
@@ -97,7 +132,8 @@ def main(argv: list[str] | None = None) -> int:
         for col in cols + (["tokens", "est. cost"] if paid else []):
             t.add_column(col)
         for o in outcomes:
-            stopped = "yes -> resumed" if o.crashed else (f"paused -> {', '.join(o.answers)}" if o.answers else "no")
+            stopped = ("yes -> saved" if o.stopped else "yes -> resumed") if o.crashed else (
+                f"paused -> {', '.join(o.answers)}" if o.answers else ("paused, saved" if o.paused else "no"))
             row = [o.scenario.key, stopped, o.decision or "-",
                    fmt_calls(o.calls), f"{o.elapsed:.2f}s"]
             if paid:

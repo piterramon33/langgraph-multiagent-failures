@@ -13,6 +13,22 @@ from .faults import TransientAgentError
 from .state import PipelineState
 
 
+def make_serde() -> JsonPlusSerializer:
+    # Register our Pydantic type so the checkpoint serializer may restore it on resume.
+    return JsonPlusSerializer(allowed_msgpack_modules=[("pipeline.state", "SubTask")])
+
+
+def sqlite_checkpointer(path: str):
+    """A checkpointer that outlives the process: a crashed or paused run can be resumed by a
+    new process that opens the same file."""
+    import sqlite3
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    # Workers run in parallel threads; SqliteSaver serializes access with its own lock.
+    return SqliteSaver(sqlite3.connect(path, check_same_thread=False), serde=make_serde())
+
+
 def build_graph(deps: Deps, checkpointer=None, persistent: bool = True):
     """``persistent=False`` compiles without a checkpointer, for servers that bring their own
     (``langgraph dev`` / Agent Server). The CLI keeps one so a crashed run can be resumed."""
@@ -47,7 +63,5 @@ def build_graph(deps: Deps, checkpointer=None, persistent: bool = True):
     if not persistent:
         return g.compile()
     if checkpointer is None:
-        # Register our Pydantic type so the checkpoint serializer may restore it on resume.
-        serde = JsonPlusSerializer(allowed_msgpack_modules=[("pipeline.state", "SubTask")])
-        checkpointer = InMemorySaver(serde=serde)
+        checkpointer = InMemorySaver(serde=make_serde())  # lives as long as this process
     return g.compile(checkpointer=checkpointer)

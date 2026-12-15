@@ -171,21 +171,47 @@ class Outcome:
     usage: dict[str, AgentUsage] = field(default_factory=dict)  # real model calls only
     answers: list[str] = field(default_factory=list)  # what the person answered, in order
     paused: bool = False  # still waiting for a person when the run returned
+    thread_id: str = ""  # the run's id in the checkpointer: what --resume takes
+
+    @property
+    def stopped(self) -> bool:
+        """Crashed and left in the checkpoint, not resumed in this process."""
+        return self.crashed and self.state is None
 
     @property
     def decision(self) -> Optional[str]:
         return (self.state or {}).get("verdict", {}).get("decision")
 
 
+def describe_tasks(snap) -> list[tuple[str, str]]:
+    """The tasks of the step a run stopped in, and what the checkpoint holds for each."""
+    out = []
+    for t in snap.tasks:
+        # Send tasks have path ("__pregel_push", index, ...); index i is worker-(i+1).
+        label = t.name
+        if t.name == "worker" and t.path and t.path[0] == "__pregel_push":
+            label = f"worker[worker-{t.path[1] + 1}]"
+        status = "FAILED" if t.error else ("done, writes saved" if t.result is not None else "pending")
+        out.append((label, status))
+    return out
+
+
 def run_scenario(sc: Scenario, llm: LLM, task: str = DEFAULT_TASK,
-                 console: Optional[Console] = None, quiet: bool = False) -> Outcome:
+                 console: Optional[Console] = None, quiet: bool = False,
+                 checkpointer=None, answers: Optional[list[str]] = None,
+                 resume_after_crash: bool = True) -> Outcome:
+    """Run one scenario. By default everything happens in this process: a crash is fixed and
+    resumed, and a pause gets the scenario's scripted answers. With a durable ``checkpointer``
+    and ``resume_after_crash=False`` / ``answers=[]`` the run is left stopped or paused in the
+    checkpoint instead, for ``resume_run`` (another process) to pick up."""
     faults = FaultInjector(faults={k: replace(v) for k, v in sc.faults.items()})  # fresh copy
     tracer = Tracer(console=console, quiet=quiet)
     meter = UsageMeter()
     llm.meter = meter  # scenarios run one at a time, so one meter per run is safe
     graph = build_graph(Deps(llm=llm, faults=faults, trace=tracer, resilience=sc.resilience,
-                             meter=meter))
-    config = {"configurable": {"thread_id": f"{sc.key}-{uuid.uuid4().hex[:8]}"}}
+                             meter=meter), checkpointer=checkpointer)
+    thread_id = f"{sc.key}-{uuid.uuid4().hex[:8]}"
+    config = {"configurable": {"thread_id": thread_id}}
 
     crashed, crash_error, tasks_at_crash = False, None, []
     t0 = time.perf_counter()
@@ -196,25 +222,65 @@ def run_scenario(sc: Scenario, llm: LLM, task: str = DEFAULT_TASK,
         crashed, crash_error = True, f"{type(e).__name__}: {e}"
         tracer("runtime", f"graph.invoke() raised {crash_error}")
         snap = graph.get_state(config)
-        for t in snap.tasks:
-            # Send tasks have path ("__pregel_push", index, ...); index i is worker-(i+1).
-            label = t.name
-            if t.name == "worker" and t.path and t.path[0] == "__pregel_push":
-                label = f"worker[worker-{t.path[1] + 1}]"
-            status = "FAILED" if t.error else ("done, writes saved" if t.result is not None else "pending")
-            tasks_at_crash.append((label, status))
+        tasks_at_crash = describe_tasks(snap)
         tracer("runtime", "checkpoint after crash: " + "; ".join(f"{n}: {s}" for n, s in tasks_at_crash))
         tracer("runtime", f"judge ran? {'verdict' in snap.values}. next={snap.next}")
-        if sc.fix_and_resume is None:
+        if sc.fix_and_resume is None or not resume_after_crash:
             return Outcome(sc, None, dict(faults.calls), time.perf_counter() - t0, tracer.events,
-                           crashed, crash_error, tasks_at_crash, meter.snapshot())
+                           crashed, crash_error, tasks_at_crash, meter.snapshot(), thread_id=thread_id)
         faults.clear(sc.fix_and_resume)
         tracer("operator", f"backend for {sc.fix_and_resume} fixed -> graph.invoke(None, same thread) to resume")
         state = graph.invoke(None, config)
 
-    state, answers, paused = answer_pauses(graph, config, state, sc.human_answers, tracer)
+    scripted = sc.human_answers if answers is None else answers
+    state, given, paused = answer_pauses(graph, config, state, scripted, tracer)
     return Outcome(sc, state, dict(faults.calls), time.perf_counter() - t0, tracer.events,
-                   crashed, crash_error, tasks_at_crash, meter.snapshot(), answers, paused)
+                   crashed, crash_error, tasks_at_crash, meter.snapshot(), given, paused, thread_id)
+
+
+def resume_run(thread_id: str, llm: LLM, checkpointer, answer: Optional[str] = None,
+               console: Optional[Console] = None, quiet: bool = False) -> Outcome:
+    """Pick up a run that another process left stopped (crash) or paused (waiting for a person).
+
+    Nothing of the first process survives except the checkpoint: the graph, the agents and the
+    fault injector are new. Time has passed, so every simulated backend is back up; the call
+    counts show which agents this process actually had to run."""
+    key = thread_id.rsplit("-", 1)[0]
+    if key not in SCENARIOS:
+        raise ValueError(f"'{thread_id}' is not a run id from this demo (expected <scenario>-<id>)")
+    sc = SCENARIOS[key]
+    faults = FaultInjector()
+    tracer = Tracer(console=console, quiet=quiet)
+    meter = UsageMeter()
+    llm.meter = meter
+    graph = build_graph(Deps(llm=llm, faults=faults, trace=tracer, resilience=sc.resilience,
+                             meter=meter), checkpointer=checkpointer)
+    config = {"configurable": {"thread_id": thread_id}}
+    snap = graph.get_state(config)
+    if not snap.values:
+        raise ValueError(f"no run '{thread_id}' in this database")
+
+    t0 = time.perf_counter()
+    tracer.reset_clock()
+    pending = [i for t in snap.tasks for i in t.interrupts]
+    given: list[str] = []
+    state = snap.values
+    if not snap.next:
+        tracer("runtime", "this run already finished; nothing to resume")
+    elif pending and answer is None:
+        pass  # answer_pauses below reports the open question and leaves it paused
+    elif pending:
+        given.append(answer)
+        tracer("human", f"answers {answer!r} -> graph.invoke(Command(resume={answer!r}), same thread)")
+        state = graph.invoke(Command(resume=answer), config)
+    else:
+        saved = describe_tasks(snap)
+        tracer("runtime", "loaded from the checkpoint: " + "; ".join(f"{n}: {s}" for n, s in saved))
+        tracer("runtime", f"next={snap.next} -> graph.invoke(None, same thread) re-runs only what didn't finish")
+        state = graph.invoke(None, config)
+    state, more, paused = answer_pauses(graph, config, state, [], tracer)
+    return Outcome(sc, state, dict(faults.calls), time.perf_counter() - t0, tracer.events,
+                   answers=given + more, paused=paused, thread_id=thread_id, usage=meter.snapshot())
 
 
 def answer_pauses(graph, config, state, scripted: list[str], tracer: Tracer):

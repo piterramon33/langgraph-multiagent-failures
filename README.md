@@ -64,6 +64,7 @@ python -m pipeline                          # all 13 scenarios, offline stub LLM
 python -m pipeline --scenario judge_down    # just one
 python -m pipeline --scenario degraded --report   # also print the final report
 python -m pipeline --scenario human --human accept  # answer the pause yourself
+python -m pipeline --scenario crash --db runs.sqlite  # crash, exit, then resume in a new process
 pytest                                      # behavior tests for every scenario
 ```
 
@@ -222,6 +223,38 @@ verdict says a person accepted the gaps; with `--human cancel` it ends `REJECT`,
 who decided (`decided_by: "human"` in the verdict). An answer that isn't one of the three is
 asked again, never guessed. With no answer at all the run simply stays paused in the
 checkpoint: anyone can resume it later with `graph.invoke(Command(resume="accept"), config)`.
+
+### Real output: resume after a restart
+
+With the in-memory checkpointer, a crashed or paused run only survives as long as the process.
+`--db` keeps checkpoints in a SQLite file instead, so the run outlives the process. The first
+process stops at the crash and prints how to resume; a second process, which shares nothing
+with the first but the file, finishes it:
+
+```
+$ python -m pipeline --scenario crash --db runs.sqlite
+  ...
+  1.43s  runtime          checkpoint after crash: worker[worker-1]: done, writes saved; worker[worker-2]: FAILED; worker[worker-3]: done, writes saved
+calls per agent: planner=1, worker-1=1, worker-2=1, worker-3=1
+saved in runs.sqlite, stopped by the crash. Resume it from any new process with:
+  python -m pipeline --db runs.sqlite --resume crash-98b7bf25
+
+$ python -m pipeline --db runs.sqlite --resume crash-98b7bf25
+  0.00s  runtime          loaded from the checkpoint: worker[worker-1]: done, writes saved; worker[worker-2]: FAILED; worker[worker-3]: done, writes saved
+  0.00s  runtime          next=('worker',) -> graph.invoke(None, same thread) re-runs only what didn't finish
+  0.03s  worker-2         start 'risks' (attempt 1)
+  0.56s  worker-2         done 'risks' (412 chars)
+  0.62s  judge            round 1: 3/3 usable results
+  0.79s  judge            verdict: APPROVE - All subtasks passed review.
+calls per agent: worker-2=1, judge=1
+```
+
+The second process ran worker-2 and the judge, nothing else: the planner's plan and the work of
+workers 1 and 3 came out of the file. A pause works the same way. `--scenario human --db
+runs.sqlite` leaves the run waiting for a person; days later,
+`--db runs.sqlite --resume human-<id> --human retry` answers it, and only the fallback worker and
+the judge run. Resuming a finished run does nothing. A resumed run starts with every simulated
+backend fixed, as if the operator repaired it before restarting.
 
 ### Real output: summary of all thirteen
 
@@ -461,7 +494,9 @@ Two things are only visible with a real model:
      downstream validator or judge catches it (scenario 5).
 3. **A checkpointer turns a crash into a pause.** Writes of the branches that finished are stored
    as pending writes. Fix the cause, call `graph.invoke(None, config)` on the same `thread_id`,
-   and only the failed branch re-runs (scenario 3 proves it with call counts).
+   and only the failed branch re-runs (scenario 3 proves it with call counts). With a durable
+   checkpointer (`SqliteSaver` here, Postgres in production) that holds across a process
+   restart too: the run, not the process, is the unit that survives.
 4. **The judge checks against the plan, not against what came back.** A missing result is a
    failure even if no error was recorded. When recovery is exhausted the judge either ships a
    clearly labelled partial answer or rejects, instead of pretending the output is complete
@@ -496,7 +531,7 @@ src/pipeline/
   llm.py        StubLLM (offline), ClaudeLLM (Anthropic SDK, structured outputs), and the
                 model-free fallbacks: template_plan, rule_based_review
   agents.py     planner, worker, judge, routing; one retry-then-fall-back rule; Resilience switches
-  graph.py      StateGraph wiring, Send fan-out, RetryPolicy on every node, InMemorySaver
+  graph.py      StateGraph wiring, Send fan-out, RetryPolicy on every node, InMemorySaver or SqliteSaver
   scenarios.py  the thirteen scenarios and the runner (crash -> resume, pause -> answer)
   studio.py     one graph per scenario for LangGraph Studio / `langgraph dev`
   trace.py      timestamped event log
@@ -522,4 +557,4 @@ langgraph.json  registers the Studio graphs
 - On Windows, clone to a short path (e.g. `C:\code\...`). Deep folders can exceed the 260-char
   path limit when pip unpacks native packages.
 - Tested with: Python 3.12 / 3.13, langgraph 1.2.25, langgraph-checkpoint 4.3.2,
-  anthropic 2.17.0.
+  langgraph-checkpoint-sqlite 3.2.0, anthropic 2.17.0.

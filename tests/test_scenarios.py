@@ -427,6 +427,80 @@ def test_reject_without_human_review_ends_without_pausing(llm):
     assert out.decision == "reject" and not out.paused and out.answers == []
 
 
+# -- durable runs: resume in a new process --------------------------------------
+
+
+def test_a_crashed_run_resumes_from_sqlite_with_a_fresh_graph(tmp_path, llm):
+    from pipeline.graph import sqlite_checkpointer
+    from pipeline.scenarios import resume_run
+
+    db = str(tmp_path / "runs.sqlite")
+    first = run_scenario(SCENARIOS["crash"], llm, quiet=True, checkpointer=sqlite_checkpointer(db),
+                         resume_after_crash=False)
+    assert first.stopped and first.thread_id.startswith("crash-")
+
+    # Nothing shared with the first run but the file: new connection, graph, agents, faults.
+    second = resume_run(first.thread_id, llm, sqlite_checkpointer(db), quiet=True)
+    assert second.decision == "approve"
+    assert second.calls == {"worker-2": 1, "judge": 1}  # workers 1 and 3 came from the file
+
+
+def test_a_paused_run_waits_in_sqlite_until_someone_answers(tmp_path, llm):
+    from pipeline.graph import sqlite_checkpointer
+    from pipeline.scenarios import resume_run
+
+    db = str(tmp_path / "runs.sqlite")
+    first = run_scenario(SCENARIOS["human"], llm, quiet=True, checkpointer=sqlite_checkpointer(db),
+                         answers=[])
+    assert first.paused
+
+    later = resume_run(first.thread_id, llm, sqlite_checkpointer(db), quiet=True)
+    assert later.paused and later.calls == {}  # no answer: still waiting, nothing ran
+
+    done = resume_run(first.thread_id, llm, sqlite_checkpointer(db), answer="accept", quiet=True)
+    assert done.state["verdict"]["decision"] == "approve_degraded"
+    assert done.state["verdict"]["decided_by"] == "human"
+
+    again = resume_run(first.thread_id, llm, sqlite_checkpointer(db), answer="retry", quiet=True)
+    assert again.calls == {} and again.decision == "approve_degraded"  # finished runs stay finished
+
+
+def test_resume_rejects_ids_that_are_not_in_the_file(tmp_path, llm):
+    from pipeline.graph import sqlite_checkpointer
+    from pipeline.scenarios import resume_run
+
+    cp = sqlite_checkpointer(str(tmp_path / "runs.sqlite"))
+    with pytest.raises(ValueError, match="not a run id"):
+        resume_run("nope-123", llm, cp, quiet=True)
+    with pytest.raises(ValueError, match="no run"):
+        resume_run("crash-00000000", llm, cp, quiet=True)
+
+
+def test_crash_and_resume_in_two_real_processes(tmp_path):
+    """The real thing: the first process exits after the crash; a second one finishes the run."""
+    import os
+    import pathlib
+    import re
+    import subprocess
+    import sys
+
+    db = str(tmp_path / "runs.sqlite")
+    env = {**os.environ, "PYTHONPATH": str(pathlib.Path(__file__).parents[1] / "src"), "COLUMNS": "400"}
+    env.pop("ANTHROPIC_API_KEY", None)  # stay on the offline stub
+    cli = [sys.executable, "-m", "pipeline", "--llm", "stub", "--latency", "0.05", "--db", db]
+
+    first = subprocess.run(cli + ["--scenario", "crash"], capture_output=True, text=True,
+                           encoding="utf-8", env=env, timeout=120)
+    assert first.returncode == 0, first.stderr
+    run_id = re.search(r"--resume (\S+)", first.stdout).group(1)
+
+    second = subprocess.run(cli + ["--resume", run_id], capture_output=True, text=True,
+                            encoding="utf-8", env=env, timeout=120)
+    assert second.returncode == 0, second.stderr
+    assert "calls per agent: worker-2=1, judge=1" in second.stdout
+    assert "APPROVE" in second.stdout
+
+
 # -- LangGraph Studio graphs ---------------------------------------------------
 
 

@@ -6,5 +6,9 @@ __pycache__/
 .pytest_cache/
 .env
 
+# durable runs (python -m pipeline --db ...)
+*.sqlite
+*.sqlite-*
+
 # langgraph dev local state
 .langgraph_api/
