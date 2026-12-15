@@ -7,6 +7,8 @@ Agents in production fail in three different ways, and each one needs a differen
   Retrying the same call is pointless; you need isolation, a fallback, or a human.
 * Bad output - the call "succeeds" but the answer is garbage. Nothing raises, so only a
   judge / validator downstream can catch it.
+* A hang - the call neither answers nor fails. Nothing raises either, so without a deadline
+  the whole step waits for it. ``AgentTimeoutError`` turns a hang into a transient error.
 """
 
 from __future__ import annotations
@@ -25,15 +27,21 @@ class PermanentAgentError(Exception):
     """Non-retryable failure (auth error, tool down, refusal, invalid request)."""
 
 
+class AgentTimeoutError(TransientAgentError):
+    """The agent missed its deadline; the call was abandoned. Retried like any transient error."""
+
+
 # bad_output: an obvious non-answer. generic_output: fluent text full of template
 # placeholders that ignores what the other workers chose. Neither one raises.
-FaultKind = Literal["transient", "permanent", "bad_output", "generic_output"]
+# hang: the call blocks (for hang_seconds, or until abandoned) and then answers normally.
+FaultKind = Literal["transient", "permanent", "bad_output", "generic_output", "hang"]
 
 
 @dataclass
 class Fault:
     kind: FaultKind
     times: Optional[int] = None  # fail the first N calls only; None = every call
+    hang_seconds: Optional[float] = None  # for "hang": how long it blocks; None = until abandoned
     active: bool = True
 
 

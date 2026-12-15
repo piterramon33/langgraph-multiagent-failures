@@ -1,7 +1,7 @@
 # LangGraph multi-agent pipeline: what happens when one agent fails?
 
 A **planner** splits a task into three subtasks, **three workers** run them **in parallel**, and a
-**judge** reviews the output. The point of the repo is not the happy path. It runs eleven
+**judge** reviews the output. The point of the repo is not the happy path. It runs twelve
 scenarios that break one agent in different ways (a worker, the planner or the judge) and
 shows, with timestamps and call counts, what LangGraph does in each case and which defense
 fixes it.
@@ -56,7 +56,7 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
 pip install -e ".[dev]"
 
-python -m pipeline                          # all 11 scenarios, offline stub LLM
+python -m pipeline                          # all 12 scenarios, offline stub LLM
 python -m pipeline --scenario judge_down    # just one
 python -m pipeline --scenario degraded --report   # also print the final report
 pytest                                      # behavior tests for every scenario
@@ -77,7 +77,7 @@ the fault injector, so the scenarios behave the same with either backend.
 
 ### Watch it in LangGraph Studio
 
-`langgraph.json` registers each of the eleven scenarios as its own graph, so you can watch the
+`langgraph.json` registers each of the twelve scenarios as its own graph, so you can watch the
 planner fan out to three workers, see a worker fail, and follow the recovery round step by step:
 
 ```bash
@@ -99,11 +99,11 @@ for example `{"task": "Plan an AI rollout for a 40-person firm"}`. Notes:
 - The server takes its own persistence, so these graphs compile without the `InMemorySaver`
   the CLI uses.
 
-Checked locally with `langgraph dev` (langgraph-api 0.20.3): all eleven graphs load; `recover`,
+Checked locally with `langgraph dev` (langgraph-api 0.20.3), before `hung` was added: all eleven graphs load; `recover`,
 `transient` (twice), and `judge_down` end `approve`, `approve` and `approve_unreviewed`; `crash`
 stops with worker-2's `PermanentAgentError`.
 
-## The eleven scenarios
+## The twelve scenarios
 
 | # | Scenario | What breaks | What LangGraph does | Defense shown | Final verdict |
 |---|----------|-------------|---------------------|---------------|---------------|
@@ -118,6 +118,7 @@ stops with worker-2's `PermanentAgentError`.
 | 9 | `planner_down` | the planner's model call fails | nothing to degrade to: no plan, no work | built-in template plan; the report says the plan wasn't tailored | approve |
 | 10 | `judge_down` | the LLM judge fails every round (and worker-3 returns junk) | without a fallback, finished work is thrown away | rule-based checks still catch the junk and trigger the fallback worker, but the verdict is marked unreviewed | approve_unreviewed |
 | 11 | `inconsistent` | worker-3 writes a fluent plan full of placeholders (`[Tool X]`) that ignores the other sections | nothing - the graph thinks it worked | judge scores sections *against each other*; the fallback worker gets the sections that passed as context | approve |
+| 12 | `hung` | worker-3's call never returns: no error, no answer | nothing raises, so the judge (which runs only after every branch) would wait forever | a 2 s deadline per worker call turns the hang into a timeout: retried, then the fallback worker covers it | approve |
 
 ### Real output: the crash scenario
 
@@ -162,7 +163,33 @@ the junk, but they can't judge quality, so the run ends `APPROVE_UNREVIEWED`, no
   1.45s  judge            verdict: APPROVE_UNREVIEWED - All subtasks passed automatic checks, but the LLM judge was down: quality was NOT reviewed.
 ```
 
-### Real output: summary of all eleven
+### Real output: the hung scenario
+
+`python -m pipeline --scenario hung`. Workers 1 and 2 are done at 0.7 s. Without a deadline they
+would wait for worker-3 forever; with one, each attempt is abandoned after 2 s:
+
+```
+  0.21s  worker-1         start 'landscape' (attempt 1)
+  0.21s  worker-3         start 'plan' (attempt 1)
+  0.21s  worker-2         start 'risks' (attempt 1)
+  0.71s  worker-1         done 'landscape' (416 chars)
+  0.73s  worker-2         done 'risks' (412 chars)
+  2.22s  worker-3         FAIL (transient) worker-3: no answer after 2s, call abandoned -> raising so RetryPolicy retries this node only
+  2.27s  worker-3         start 'plan' (attempt 2)
+  4.29s  worker-3         FAIL (transient) worker-3: no answer after 2s, call abandoned -> raising so RetryPolicy retries this node only
+  4.39s  worker-3         start 'plan' (attempt 3)
+  6.41s  worker-3         FAIL (transient) worker-3: no answer after 2s, call abandoned -> retries exhausted after 3 attempt(s), falling back
+  6.41s  judge            round 1: 2/3 usable results; failed: ['plan']
+  6.54s  judge            verdict: REVISE - Sending ['plan'] to the fallback worker (round 2).
+  6.55s  fallback-worker  start 'plan' (attempt 1, given 2 passed section(s) as context)
+  7.08s  fallback-worker  done 'plan' (496 chars)
+  7.21s  judge            verdict: APPROVE - All subtasks passed review.
+```
+
+Note the price of retrying a hang: three attempts at 2 s each is 6 s of waiting before the
+fallback starts. A deadline is per attempt, so the worst case is attempts x deadline.
+
+### Real output: summary of all twelve
 
 ```
 scenario           crashed?        final verdict       calls per agent
@@ -177,6 +204,7 @@ retries_exhausted  no              approve             planner=1, worker-1=1, wo
 planner_down       no              approve             planner=1, worker-1=1, worker-2=1, worker-3=1, judge=1
 judge_down         no              approve_unreviewed  planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=1, judge=2
 inconsistent       no              approve             planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=1, judge=2
+hung               no              approve             planner=1, worker-1=1, worker-2=1, worker-3=3, fallback-worker=1, judge=2
 ```
 
 The call counts are the proof: retries and resumes touch only the agent that failed. In `crash`,
@@ -313,9 +341,9 @@ the report replaced its text with `MISSING`. Now the verdict tells the two gaps 
 `missing` (nothing was produced) and `below_bar` (produced, but failed the final review). A
 below-bar section stays in the report under a `BELOW THE BAR` warning with the judge's reason.
 
-### Real output: all eleven on Claude, on a flaky network
+### Real output: scenarios 1-11 on Claude, on a flaky network
 
-`python -m pipeline --llm claude`, all eleven scenarios: about 110 model calls, 120k tokens,
+`python -m pipeline --llm claude`, run before scenario 12 existed: about 110 model calls, 120k tokens,
 **est. $1.31** at list prices. The network was unreliable for most of the run: connection resets,
 DNS failures (`getaddrinfo failed`) and 5-second connect timeouts. That made 24 *real* failures
 on top of the injected ones, in 9 of the 11 scenarios:
@@ -414,6 +442,10 @@ Two things are only visible with a real model:
 7. **Parallel agents need a consistency check.** Workers that run in parallel can't see each
    other, so each section can be fine on its own and still not fit the others. Review the
    sections against each other, and give any redo the sections that passed (scenario 11).
+8. **Give every call a deadline.** A hung agent is the quiet killer: it raises nothing, so
+   retries and error handling never fire, and the judge can't start until every parallel branch
+   is done. A per-call deadline (`Resilience.worker_timeout`) turns the hang into a timeout that
+   the existing retry-then-fall-back rule handles. Budget for attempts x deadline (scenario 12).
 
 ## Layout
 
@@ -425,7 +457,7 @@ src/pipeline/
                 model-free fallbacks: template_plan, rule_based_review
   agents.py     planner, worker, judge, routing; one retry-then-fall-back rule; Resilience switches
   graph.py      StateGraph wiring, Send fan-out, RetryPolicy on every node, InMemorySaver
-  scenarios.py  the eleven scenarios and the runner (crash -> inspect -> fix -> resume)
+  scenarios.py  the twelve scenarios and the runner (crash -> inspect -> fix -> resume)
   studio.py     one graph per scenario for LangGraph Studio / `langgraph dev`
   trace.py      timestamped event log
   usage.py      tokens and estimated cost per agent (list prices, fallback attempts priced per model)
@@ -442,7 +474,11 @@ langgraph.json  registers the Studio graphs
 - The naive graph (`Resilience(retry=False, isolate=False, recover=False)`) is kept on purpose for
   scenario 3. With it, a planner or judge failure crashes the run too; the tests cover both.
 - With Claude, each scenario takes roughly 30-90 s and a handful of model calls; the judge is the
-  slowest step. With the stub, all eleven run in about 15 s.
+  slowest step. With the stub, all twelve run in about 20 s.
+- The worker deadline runs the call in a daemon thread and stops waiting when time is up.
+  Python can't kill a thread, so the late call is *abandoned*: the simulated hang stops, but a
+  real HTTP request would finish (and be billed) in the background. With Claude the 2 s demo
+  deadline is raised to 90 s (`ClaudeLLM.min_timeout`), since a real worker call takes 10-25 s.
 - On Windows, clone to a short path (e.g. `C:\code\...`). Deep folders can exceed the 260-char
   path limit when pip unpacks native packages.
 - Tested with: Python 3.12 / 3.13, langgraph 1.2.25, langgraph-checkpoint 4.3.2,

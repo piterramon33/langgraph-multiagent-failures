@@ -303,6 +303,56 @@ def test_stub_runs_record_no_usage(llm):
     assert run("happy", llm).usage == {}
 
 
+# -- hung workers and deadlines -------------------------------------------------
+
+
+def _first(out, agent, prefix):
+    return min(e.t for e in out.events if e.agent == agent and e.message.startswith(prefix))
+
+
+def test_without_a_deadline_the_whole_step_waits_for_a_hung_worker(llm):
+    out = run_adhoc(llm, {"worker-3": Fault("hang", hang_seconds=1.0)})
+    assert out.decision == "approve"  # it does answer in the end...
+    assert out.calls["worker-3"] == 1 and "fallback-worker" not in out.calls
+    # ...but the judge starts only after the slow branch: workers 1 and 2 sat finished for ~1 s.
+    assert _first(out, "judge", "round 1") - _first(out, "worker-1", "done") >= 0.9
+
+
+def test_a_deadline_turns_a_hang_into_a_timeout_that_is_retried_then_covered(llm):
+    import threading
+    out = run_adhoc(llm, {"worker-3": Fault("hang")}, Resilience(worker_timeout=0.3))
+    assert out.decision == "approve"
+    assert out.calls["worker-3"] == 3  # each attempt timed out
+    assert out.calls["fallback-worker"] == 1
+    timeouts = [e for e in out.events if e.agent == "worker-3" and "no answer after 0.3s" in e.message]
+    assert len(timeouts) == 3
+    assert "retries exhausted" in timeouts[-1].message
+    # The abandoned calls were told to stop, so no hung thread is left behind.
+    assert not [t for t in threading.enumerate() if t.name == "worker-3-call" and t.is_alive()]
+
+
+def test_hung_scenario_meets_its_deadline_on_the_stub():
+    out = run_scenario(SCENARIOS["hung"], StubLLM(latency=0.05), quiet=True)
+    assert out.decision == "approve"
+    assert out.calls["worker-3"] == 3 and out.calls["fallback-worker"] == 1
+    assert out.elapsed < 3 * 2.0 + 2  # three 2 s deadlines plus the rest, not "forever"
+
+
+def test_a_slow_backend_raises_the_deadline_instead_of_timing_out_every_call(llm):
+    class SlowBackend(StubLLM):
+        min_timeout = 0.8  # like ClaudeLLM.min_timeout: real calls need more than a demo deadline
+
+    out = run_adhoc(SlowBackend(latency=0.05), {"worker-3": Fault("hang", hang_seconds=0.4)},
+                    Resilience(worker_timeout=0.1))
+    assert out.calls["worker-3"] == 1  # 0.4 s is within the raised 0.8 s deadline
+    assert "fallback-worker" not in out.calls
+
+
+def test_usage_is_still_attributed_when_calls_run_under_a_deadline():
+    out = run_adhoc(MeteredStub(latency=0.05), {}, Resilience(worker_timeout=5.0))
+    assert {a: u.calls for a, u in out.usage.items()} == ONE_EACH
+
+
 # -- LangGraph Studio graphs ---------------------------------------------------
 
 

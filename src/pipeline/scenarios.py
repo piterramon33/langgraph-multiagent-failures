@@ -127,6 +127,18 @@ SCENARIOS: dict[str, Scenario] = {s.key: s for s in [
                "its redo builds on them instead of guessing again.",
         faults={"worker-3": Fault("generic_output")},
     ),
+    Scenario(
+        key="hung",
+        title="Hung worker -> deadline, abandon, fall back",
+        story="worker-3's call never returns: no error, no answer. Each worker call has a 2 s "
+              "deadline (90 s on Claude); worker-3 misses it on every attempt.",
+        lesson="A hang raises nothing, so retries and error handling never fire: without a "
+               "deadline the judge waits forever, because it runs only after every parallel "
+               "branch is done. A deadline turns the hang into a timeout, which is retried and "
+               "then handed to the fallback worker like any other failure.",
+        faults={"worker-3": Fault("hang")},
+        resilience=Resilience(worker_timeout=2.0),
+    ),
 ]}
 
 

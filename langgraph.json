@@ -13,6 +13,7 @@
     "retries_exhausted": "./src/pipeline/studio.py:retries_exhausted",
     "planner_down": "./src/pipeline/studio.py:planner_down",
     "judge_down": "./src/pipeline/studio.py:judge_down",
-    "inconsistent": "./src/pipeline/studio.py:inconsistent"
+    "inconsistent": "./src/pipeline/studio.py:inconsistent",
+    "hung": "./src/pipeline/studio.py:hung"
   }
 }

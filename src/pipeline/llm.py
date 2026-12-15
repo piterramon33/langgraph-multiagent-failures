@@ -86,6 +86,7 @@ class StubLLM:
 
     name = "stub"
     meter: Optional[UsageMeter] = None  # the stub makes no paid calls, so it records nothing
+    min_timeout = 0.0  # any worker deadline works: the stub answers in ``latency`` seconds
 
     def __init__(self, latency: float = 0.5):
         self.latency = latency
@@ -127,6 +128,8 @@ class ClaudeLLM:
 
     name = "claude"
     meter: Optional[UsageMeter] = None  # set per run; records tokens of every response
+    # A worker call takes ~10-25 s, so a scenario's short demo deadline is raised to this.
+    min_timeout = 90.0
 
     def __init__(self, model: Optional[str] = None):
         import anthropic  # lazy: the stub path must work without network or credentials

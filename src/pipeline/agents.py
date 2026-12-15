@@ -12,6 +12,7 @@ With ``Resilience.isolate=False`` (the naive graph) every error propagates inste
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -19,7 +20,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END
 from langgraph.types import Send
 
-from .faults import FaultInjector, TransientAgentError
+from .faults import AgentTimeoutError, FaultInjector, TransientAgentError
 from .llm import LLM, rule_based_review, template_plan
 from .state import PipelineState, Section, SubTask, Verdict, WorkerInput, WorkerResult
 from .trace import Tracer
@@ -49,6 +50,35 @@ class Resilience:
     max_rounds: int = 2  # judge rounds (1 = no recovery round)
     pass_score: int = 6  # judge score below this means "redo"
     min_usable: int = 2  # fewest good results for a degraded-but-accepted answer
+    # Deadline for one worker call, in seconds. None = wait as long as it takes: a hung worker
+    # then holds up its whole superstep, because the judge only runs once every branch is done.
+    # A backend can raise it (``LLM.min_timeout``): real model calls are slower than the stub.
+    worker_timeout: Optional[float] = None
+
+
+def call_with_deadline(fn, timeout: float, abandon: threading.Event, who: str):
+    """Run ``fn`` in a daemon thread and stop waiting after ``timeout`` seconds.
+
+    Python can't kill a thread, so a late call is *abandoned*: ``abandon`` is set so a call
+    that checks it can stop, and nothing it returns afterwards is used. (A real HTTP request
+    would still finish, and be billed, in the background.)"""
+    box: dict = {}
+
+    def target():
+        try:
+            box["value"] = fn()
+        except BaseException as e:  # handed back to the node below
+            box["error"] = e
+
+    t = threading.Thread(target=target, daemon=True, name=f"{who}-call")
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        abandon.set()
+        raise AgentTimeoutError(f"{who}: no answer after {timeout:g}s, call abandoned")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
 
 
 @dataclass
@@ -62,6 +92,9 @@ class Deps:
 
 def make_nodes(d: Deps):
     llm, faults, trace, res, meter = d.llm, d.faults, d.trace, d.resilience, d.meter
+    timeout = res.worker_timeout
+    if timeout is not None:
+        timeout = max(timeout, getattr(llm, "min_timeout", 0.0))
 
     def retry_or_fall_back(agent: str, err: TransientAgentError, attempt: int) -> bool:
         """For a transient error: True = re-raise (RetryPolicy retries, or the run crashes),
@@ -126,6 +159,15 @@ def make_nodes(d: Deps):
             return {"results": [WorkerResult(subtask_id=st.id, worker=name, status="failed",
                                              output="", error=str(err), round=inp["round"])]}
 
+        abandon = threading.Event()
+
+        def call() -> str:
+            if fault == "hang":  # simulated: blocks, then answers as if nothing happened
+                if abandon.wait(faults.faults[name].hang_seconds):
+                    return ""  # abandoned by the deadline; the node has moved on
+            with meter.agent(name):  # usage is attributed per thread, so enter it here
+                return llm.work(inp["task"], st, inp["feedback"], ctx or None)
+
         try:
             if fault in ("transient", "permanent"):
                 faults.raise_for(name, fault, attempt)
@@ -133,9 +175,10 @@ def make_nodes(d: Deps):
                 output = BAD_OUTPUT
             elif fault == "generic_output":
                 output = GENERIC_OUTPUT
+            elif timeout is None:
+                output = call()
             else:
-                with meter.agent(name):
-                    output = llm.work(inp["task"], st, inp["feedback"], ctx or None)
+                output = call_with_deadline(call, timeout, abandon, name)
         except TransientAgentError as e:
             if retry_or_fall_back(name, e, attempt):
                 raise
