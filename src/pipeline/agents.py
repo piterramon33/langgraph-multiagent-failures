@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END
 from langgraph.types import Send
 
@@ -75,13 +76,16 @@ def make_nodes(d: Deps):
         trace(agent, f"FAIL (transient) {err} -> retries exhausted after {attempt} attempt(s), falling back")
         return False
 
+    def run_of(config: RunnableConfig) -> str:
+        return str((config or {}).get("configurable", {}).get("thread_id", ""))
+
     def crash(agent: str, err: Exception) -> None:
         trace(agent, f"CRASH {err} -> unhandled, the run aborts")
 
     # -- planner -------------------------------------------------------------
-    def planner(state: PipelineState) -> dict:
+    def planner(state: PipelineState, config: RunnableConfig) -> dict:
         task = state["task"]
-        attempt, fault = faults.check("planner", "plan")
+        attempt, fault = faults.check("planner", "plan", run_of(config))
         trace("planner", f"planning task: {task!r} (attempt {attempt})")
         source = "llm"
         try:
@@ -111,9 +115,9 @@ def make_nodes(d: Deps):
         ]
 
     # -- worker (shared by the 3 parallel workers and the fallback worker) ---
-    def run_worker(inp: WorkerInput) -> dict:
+    def run_worker(inp: WorkerInput, config: RunnableConfig) -> dict:
         name, st = inp["worker"], inp["subtask"]
-        attempt, fault = faults.check(name, st.id)
+        attempt, fault = faults.check(name, st.id, run_of(config))
         ctx = inp.get("context") or []
         given = f", given {len(ctx)} passed section(s) as context" if ctx else ""
         trace(name, f"start '{st.id}' (attempt {attempt}{given})")
@@ -148,7 +152,7 @@ def make_nodes(d: Deps):
                                          output=output, error=None, round=inp["round"])]}
 
     # -- judge ---------------------------------------------------------------
-    def judge(state: PipelineState) -> dict:
+    def judge(state: PipelineState, config: RunnableConfig) -> dict:
         rnd = state["round"]
         subtasks: list[SubTask] = state["subtasks"]
         results = {r["subtask_id"]: r for r in state.get("results", [])}
@@ -164,7 +168,7 @@ def make_nodes(d: Deps):
         #    If the LLM judge itself is down, fall back to rule-based checks.
         report, reviewed_by = None, "llm"
         if ok:
-            attempt, fault = faults.check("judge", f"round-{rnd}")
+            attempt, fault = faults.check("judge", f"round-{rnd}", run_of(config))
             try:
                 if fault in ("transient", "permanent"):
                     faults.raise_for("judge", fault, attempt)

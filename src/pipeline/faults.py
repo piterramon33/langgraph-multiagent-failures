@@ -47,15 +47,18 @@ class FaultInjector:
 
     faults: dict[str, Fault] = field(default_factory=dict)
     calls: Counter = field(default_factory=Counter)  # total calls per agent
-    attempts: Counter = field(default_factory=Counter)  # calls per (agent, subtask)
+    attempts: Counter = field(default_factory=Counter)  # calls per (run, agent, subtask)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def check(self, agent: str, subtask_id: str) -> tuple[int, Optional[FaultKind]]:
-        """Register a call. Returns (attempt number for this subtask, fault kind or None)."""
+    def check(self, agent: str, subtask_id: str, run: str = "") -> tuple[int, Optional[FaultKind]]:
+        """Register a call. Returns (attempt number for this subtask, fault kind or None).
+
+        Attempts are counted per run (the thread id), so a graph that serves many runs, as in
+        LangGraph Studio, gives every run the same faults: "fail twice" means twice per run."""
         with self._lock:
             self.calls[agent] += 1
-            self.attempts[(agent, subtask_id)] += 1
-            n = self.attempts[(agent, subtask_id)]
+            self.attempts[(run, agent, subtask_id)] += 1
+            n = self.attempts[(run, agent, subtask_id)]
         fault = self.faults.get(agent)
         if fault is None or not fault.active:
             return n, None

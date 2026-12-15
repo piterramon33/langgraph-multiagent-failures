@@ -303,6 +303,37 @@ def test_stub_runs_record_no_usage(llm):
     assert run("happy", llm).usage == {}
 
 
+# -- LangGraph Studio graphs ---------------------------------------------------
+
+
+def test_studio_graphs_match_langgraph_json_and_bring_no_checkpointer(monkeypatch):
+    import importlib
+    import json
+    import pathlib
+    monkeypatch.setenv("PIPELINE_LATENCY", "0.05")
+    monkeypatch.delenv("PIPELINE_LLM", raising=False)
+    studio = importlib.reload(importlib.import_module("pipeline.studio"))
+    cfg = json.loads((pathlib.Path(__file__).parents[1] / "langgraph.json").read_text())
+    assert set(cfg["graphs"]) == set(SCENARIOS)
+    for key, path in cfg["graphs"].items():
+        assert path == f"./src/pipeline/studio.py:{key}"
+        graph = getattr(studio, key)
+        assert graph.checkpointer is None  # the server brings its own persistence
+        assert isinstance(graph.builder.nodes, dict)
+
+
+def test_studio_graph_fails_the_same_way_on_every_run(monkeypatch):
+    """One graph serves many runs in Studio: 'fail twice' must mean twice per run."""
+    import importlib
+    monkeypatch.setenv("PIPELINE_LATENCY", "0.05")
+    monkeypatch.delenv("PIPELINE_LLM", raising=False)
+    studio = importlib.reload(importlib.import_module("pipeline.studio"))
+    for n, thread in enumerate(["run-a", "run-b"], start=1):
+        state = studio.transient.invoke({"task": "t"}, {"configurable": {"thread_id": thread}})
+        assert state["verdict"]["decision"] == "approve"
+        assert studio.INJECTORS["transient"].calls["worker-2"] == 3 * n  # 2 failures + 1 success, each run
+
+
 # -- every scenario -----------------------------------------------------------
 
 

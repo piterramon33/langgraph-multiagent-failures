@@ -12,7 +12,9 @@ from .faults import TransientAgentError
 from .state import PipelineState
 
 
-def build_graph(deps: Deps, checkpointer=None):
+def build_graph(deps: Deps, checkpointer=None, persistent: bool = True):
+    """``persistent=False`` compiles without a checkpointer, for servers that bring their own
+    (``langgraph dev`` / Agent Server). The CLI keeps one so a crashed run can be resumed."""
     planner, fan_out, run_worker, judge, route_after_judge = make_nodes(deps)
     res = deps.resilience
 
@@ -39,6 +41,8 @@ def build_graph(deps: Deps, checkpointer=None):
     g.add_conditional_edges("judge", route_after_judge, ["fallback_worker", END])
     g.add_edge("fallback_worker", "judge")
 
+    if not persistent:
+        return g.compile()
     if checkpointer is None:
         # Register our Pydantic type so the checkpoint serializer may restore it on resume.
         serde = JsonPlusSerializer(allowed_msgpack_modules=[("pipeline.state", "SubTask")])

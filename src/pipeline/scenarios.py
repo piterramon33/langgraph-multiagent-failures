@@ -1,4 +1,4 @@
-"""Ten failure scenarios, each a different answer to "what happens when one agent fails?"."""
+"""Eleven failure scenarios, each a different answer to "what happens when one agent fails?"."""
 
 from __future__ import annotations
 

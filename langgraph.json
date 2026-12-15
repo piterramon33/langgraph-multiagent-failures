@@ -1,0 +1,18 @@
+{
+  "dependencies": [
+    "."
+  ],
+  "graphs": {
+    "happy": "./src/pipeline/studio.py:happy",
+    "transient": "./src/pipeline/studio.py:transient",
+    "crash": "./src/pipeline/studio.py:crash",
+    "recover": "./src/pipeline/studio.py:recover",
+    "bad_output": "./src/pipeline/studio.py:bad_output",
+    "degraded": "./src/pipeline/studio.py:degraded",
+    "reject": "./src/pipeline/studio.py:reject",
+    "retries_exhausted": "./src/pipeline/studio.py:retries_exhausted",
+    "planner_down": "./src/pipeline/studio.py:planner_down",
+    "judge_down": "./src/pipeline/studio.py:judge_down",
+    "inconsistent": "./src/pipeline/studio.py:inconsistent"
+  }
+}

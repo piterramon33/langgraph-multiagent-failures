@@ -75,6 +75,34 @@ structured outputs (`messages.parse` + Pydantic) for the plan and the judge's sc
 `claude-opus-5-5` by default (`PIPELINE_MODEL` overrides it). Failures are still *injected* by
 the fault injector, so the scenarios behave the same with either backend.
 
+### Watch it in LangGraph Studio
+
+`langgraph.json` registers each of the eleven scenarios as its own graph, so you can watch the
+planner fan out to three workers, see a worker fail, and follow the recovery round step by step:
+
+```bash
+pip install -e . "langgraph-cli[inmem]"
+langgraph dev            # then open the Studio link it prints
+```
+
+Pick a scenario (`recover`, `judge_down`, ...) in the graph dropdown and send any task as input,
+for example `{"task": "Plan an AI rollout for a 40-person firm"}`. Notes:
+
+- It runs on the offline stub by default, so opening Studio costs nothing. Set
+  `PIPELINE_LLM=claude` before `langgraph dev` to run the agents on Claude.
+- Faults are counted per thread, so every run of a scenario fails the same way: in `transient`,
+  worker-2 is rate limited twice on each new run, not just the first one.
+- `crash` uses the naive graph, so the run ends with the error and Studio shows the checkpoint
+  it left. The server cancels the other two workers as soon as worker-2 fails (`CancelledError`),
+  where the CLI lets them finish and then throws their results away; either way nothing from
+  that step is saved. Studio has no "fix the backend" step, so the resume is shown by the CLI.
+- The server takes its own persistence, so these graphs compile without the `InMemorySaver`
+  the CLI uses.
+
+Checked locally with `langgraph dev` (langgraph-api 0.20.3): all eleven graphs load; `recover`,
+`transient` (twice), and `judge_down` end `approve`, `approve` and `approve_unreviewed`; `crash`
+stops with worker-2's `PermanentAgentError`.
+
 ## The eleven scenarios
 
 | # | Scenario | What breaks | What LangGraph does | Defense shown | Final verdict |
@@ -398,10 +426,12 @@ src/pipeline/
   agents.py     planner, worker, judge, routing; one retry-then-fall-back rule; Resilience switches
   graph.py      StateGraph wiring, Send fan-out, RetryPolicy on every node, InMemorySaver
   scenarios.py  the eleven scenarios and the runner (crash -> inspect -> fix -> resume)
+  studio.py     one graph per scenario for LangGraph Studio / `langgraph dev`
   trace.py      timestamped event log
   usage.py      tokens and estimated cost per agent (list prices, fallback attempts priced per model)
   __main__.py   CLI
 tests/test_scenarios.py
+langgraph.json  registers the Studio graphs
 ```
 
 ## Notes

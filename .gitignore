@@ -5,3 +5,6 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .env
+
+# langgraph dev local state
+.langgraph_api/
