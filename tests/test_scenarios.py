@@ -335,7 +335,9 @@ def test_hung_scenario_meets_its_deadline_on_the_stub():
     out = run_scenario(SCENARIOS["hung"], StubLLM(latency=0.05), quiet=True)
     assert out.decision == "approve"
     assert out.calls["worker-3"] == 3 and out.calls["fallback-worker"] == 1
-    assert out.elapsed < 3 * 2.0 + 2  # three 2 s deadlines plus the rest, not "forever"
+    # Three 2 s deadlines plus the rest of the run: bounded, not "forever". The margin is wide
+    # on purpose, since a busy machine can stretch the rest of the run by seconds.
+    assert 3 * 2.0 <= out.elapsed < 3 * 2.0 + 10
 
 
 def test_a_slow_backend_raises_the_deadline_instead_of_timing_out_every_call(llm):
