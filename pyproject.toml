@@ -19,6 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+gif = ["pillow>=10"]  # only for scripts/make_gif.py
 
 [tool.setuptools.packages.find]
 where = ["src"]

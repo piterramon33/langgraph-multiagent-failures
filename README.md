@@ -6,6 +6,12 @@ scenarios that break one agent in different ways (a worker, the planner or the j
 shows, with timestamps and call counts, what LangGraph does in each case and which defense
 fixes it.
 
+![worker-2 crashes mid-run; a second process resumes the run from SQLite and only worker-2 and the judge run again](docs/demo.gif)
+
+*Scenario `crash` with `--db`: worker-2 crashes while workers 1 and 3 finish, the process exits,
+and a new process picks the run up from the SQLite checkpoint. Real output from the offline stub,
+redrawn by [`scripts/make_gif.py`](scripts/make_gif.py).*
+
 ```
             +-----------+
  START ---> |  planner  |   down? -> built-in template plan
@@ -539,6 +545,7 @@ src/pipeline/
   __main__.py   CLI
 tests/test_scenarios.py
 langgraph.json  registers the Studio graphs
+scripts/make_gif.py  redraws docs/demo.gif from a real run (needs Pillow: pip install -e .[gif])
 ```
 
 ## Notes
