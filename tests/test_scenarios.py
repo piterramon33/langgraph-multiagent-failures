@@ -322,11 +322,11 @@ def test_a_deadline_turns_a_hang_into_a_timeout_that_is_retried_then_covered(llm
     import threading
     out = run_adhoc(llm, {"worker-3": Fault("hang")}, Resilience(worker_timeout=0.3))
     assert out.decision == "approve"
-    assert out.calls["worker-3"] == 3  # each attempt timed out
+    assert out.calls["worker-3"] == 2  # timeouts get one retry, not two like errors
     assert out.calls["fallback-worker"] == 1
     timeouts = [e for e in out.events if e.agent == "worker-3" and "no answer after 0.3s" in e.message]
-    assert len(timeouts) == 3
-    assert "retries exhausted" in timeouts[-1].message
+    assert len(timeouts) == 2
+    assert "retries exhausted after 2 attempt(s) (timeouts get fewer)" in timeouts[-1].message
     # The abandoned calls were told to stop, so no hung thread is left behind.
     assert not [t for t in threading.enumerate() if t.name == "worker-3-call" and t.is_alive()]
 
@@ -334,10 +334,22 @@ def test_a_deadline_turns_a_hang_into_a_timeout_that_is_retried_then_covered(llm
 def test_hung_scenario_meets_its_deadline_on_the_stub():
     out = run_scenario(SCENARIOS["hung"], StubLLM(latency=0.05), quiet=True)
     assert out.decision == "approve"
-    assert out.calls["worker-3"] == 3 and out.calls["fallback-worker"] == 1
-    # Three 2 s deadlines plus the rest of the run: bounded, not "forever". The margin is wide
+    assert out.calls["worker-3"] == 2 and out.calls["fallback-worker"] == 1
+    # Two 2 s deadlines plus the rest of the run: bounded, not "forever". The margin is wide
     # on purpose, since a busy machine can stretch the rest of the run by seconds.
-    assert 3 * 2.0 <= out.elapsed < 3 * 2.0 + 10
+    assert 2 * 2.0 <= out.elapsed < 2 * 2.0 + 10
+
+
+def test_timeouts_and_errors_have_separate_attempt_limits(llm):
+    # A timeout limit of 1: no retry at all for a hang, straight to the fallback worker...
+    out = run_adhoc(llm, {"worker-3": Fault("hang")}, Resilience(worker_timeout=0.3, timeout_attempts=1))
+    assert out.calls["worker-3"] == 1 and out.calls["fallback-worker"] == 1
+    assert out.decision == "approve"
+    # ...while an ordinary transient error on the same graph still gets all of max_attempts.
+    out = run_adhoc(llm, {"worker-3": Fault("transient", times=2)},
+                    Resilience(worker_timeout=5.0, timeout_attempts=1))
+    assert out.calls["worker-3"] == 3 and "fallback-worker" not in out.calls
+    assert out.decision == "approve"
 
 
 def test_a_slow_backend_raises_the_deadline_instead_of_timing_out_every_call(llm):

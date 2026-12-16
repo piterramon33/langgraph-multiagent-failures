@@ -181,29 +181,38 @@ the junk, but they can't judge quality, so the run ends `APPROVE_UNREVIEWED`, no
 
 ### Real output: the hung scenario
 
-`python -m pipeline --scenario hung`. Workers 1 and 2 are done at 0.7 s. Without a deadline they
+`python -m pipeline --scenario hung`. Workers 1 and 2 are done at 1.2 s. Without a deadline they
 would wait for worker-3 forever; with one, each attempt is abandoned after 2 s:
 
 ```
-  0.21s  worker-1         start 'landscape' (attempt 1)
-  0.21s  worker-3         start 'plan' (attempt 1)
-  0.21s  worker-2         start 'risks' (attempt 1)
-  0.71s  worker-1         done 'landscape' (416 chars)
-  0.73s  worker-2         done 'risks' (412 chars)
-  2.22s  worker-3         FAIL (transient) worker-3: no answer after 2s, call abandoned -> raising so RetryPolicy retries this node only
-  2.27s  worker-3         start 'plan' (attempt 2)
-  4.29s  worker-3         FAIL (transient) worker-3: no answer after 2s, call abandoned -> raising so RetryPolicy retries this node only
-  4.39s  worker-3         start 'plan' (attempt 3)
-  6.41s  worker-3         FAIL (transient) worker-3: no answer after 2s, call abandoned -> retries exhausted after 3 attempt(s), falling back
-  6.41s  judge            round 1: 2/3 usable results; failed: ['plan']
-  6.54s  judge            verdict: REVISE - Sending ['plan'] to the fallback worker (round 2).
-  6.55s  fallback-worker  start 'plan' (attempt 1, given 2 passed section(s) as context)
-  7.08s  fallback-worker  done 'plan' (496 chars)
-  7.21s  judge            verdict: APPROVE - All subtasks passed review.
+  0.59s  worker-1         start 'landscape' (attempt 1)
+  0.59s  worker-2         start 'risks' (attempt 1)
+  0.61s  worker-3         start 'plan' (attempt 1)
+  1.19s  worker-1         done 'landscape' (416 chars)
+  1.20s  worker-2         done 'risks' (412 chars)
+  2.67s  worker-3         FAIL (transient) worker-3: no answer after 2s, call abandoned -> raising so RetryPolicy retries this node only
+  2.72s  worker-3         start 'plan' (attempt 2)
+  4.85s  worker-3         FAIL (transient) worker-3: no answer after 2s, call abandoned -> retries exhausted after 2 attempt(s) (timeouts get fewer), falling back
+  4.86s  judge            round 1: 2/3 usable results; failed: ['plan']
+  5.10s  judge            verdict: REVISE - Sending ['plan'] to the fallback worker (round 2).
+  5.16s  fallback-worker  start 'plan' (attempt 1, given 2 passed section(s) as context)
+  5.82s  fallback-worker  done 'plan' (496 chars)
+  6.03s  judge            verdict: APPROVE - All subtasks passed review.
 ```
 
-Note the price of retrying a hang: three attempts at 2 s each is 6 s of waiting before the
-fallback starts. A deadline is per attempt, so the worst case is attempts x deadline.
+Note the price of retrying a hang: a deadline is per attempt, so the worst case is attempts x
+deadline. That's why timeouts get their own, smaller limit (`Resilience.timeout_attempts`, 2)
+than errors (`max_attempts`, 3): an error is often a blip, but a backend that hung once usually
+hangs again. One retry covers a one-off network stall; after that the fallback worker takes
+over. LangGraph takes a list of `RetryPolicy`, and the first whose `retry_on` matches wins, so
+the timeout policy goes first:
+
+```python
+retry = [
+    RetryPolicy(max_attempts=res.timeout_attempts, retry_on=AgentTimeoutError, **common),
+    RetryPolicy(max_attempts=res.max_attempts, retry_on=TransientAgentError, **common),
+]
+```
 
 ### Real output: the human scenario
 
@@ -277,7 +286,7 @@ retries_exhausted  no              approve             planner=1, worker-1=1, wo
 planner_down       no              approve             planner=1, worker-1=1, worker-2=1, worker-3=1, judge=1
 judge_down         no              approve_unreviewed  planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=1, judge=2
 inconsistent       no              approve             planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=1, judge=2
-hung               no              approve             planner=1, worker-1=1, worker-2=1, worker-3=3, fallback-worker=1, judge=2
+hung               no              approve             planner=1, worker-1=1, worker-2=1, worker-3=2, fallback-worker=1, judge=2
 human              paused -> retry  approve             planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=4, judge=3
 ```
 
@@ -490,8 +499,13 @@ Two things are only visible with a real model:
 ```
 scenario  final verdict  scores (by subtask)  calls per agent                                                            cost    time
 hung      approve        8 / 7 / 8            planner=1, worker-1=1, worker-2=1, worker-3=3, fallback-worker=1, judge=2  $0.136  312.34s
+hung (*)  approve        8 / 6 / 6            planner=1, worker-1=1, worker-2=1, worker-3=2, fallback-worker=1, judge=2  $0.152  231.08s
 human     approve        9 / 8 / 7            planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=4, judge=3  $0.167   68.12s
 ```
+
+(*) After timeouts got their own attempt limit (`timeout_attempts=2`, see below); the first `hung`
+row is from before, with 3 attempts like any error. The scores differ because each run is a new
+plan and new sections from Claude, not because of the change.
 
 **`hung`: the deadline is what lets the run finish, and on Claude it costs minutes.** A real
 model call can legitimately take tens of seconds, so the deadline can't go below 90 s
@@ -511,9 +525,17 @@ so it has no line in the cost breakdown.
 312.33s  judge            verdict: APPROVE - All subtasks passed review.
 ```
 
-Workers 1 and 2 were done at 23 s; the run ended at 312 s. If a hang is a known risk, a retry
-policy with fewer attempts for timeouts than for errors is the cheap fix: retrying a call that
-hung rarely helps.
+Workers 1 and 2 were done at 23 s; the run ended at 312 s. Retrying a call that hung rarely
+helps, so timeouts now get 2 attempts instead of 3. The same scenario on Claude after that change
+ends at 231 s instead of 312 s, one 90 s deadline less:
+
+```
+ 12.45s  worker-3         start 'change_and_rollout' (attempt 1)
+102.53s  worker-3         FAIL (transient) worker-3: no answer after 90s, call abandoned -> raising so RetryPolicy retries this node only
+192.72s  worker-3         FAIL (transient) worker-3: no answer after 90s, call abandoned -> retries exhausted after 2 attempt(s) (timeouts get fewer), falling back
+213.57s  fallback-worker  done 'change_and_rollout' (2058 chars)
+230.83s  judge            verdict: APPROVE - All subtasks passed review.
+```
 
 **`human`: the person's answer bought the best sections of the run.** After two failed rounds the
 judge said REJECT and the run paused. The scripted answer `retry` sent only the two missing
@@ -565,7 +587,8 @@ failed (7):
 8. **Give every call a deadline.** A hung agent is the quiet killer: it raises nothing, so
    retries and error handling never fire, and the judge can't start until every parallel branch
    is done. A per-call deadline (`Resilience.worker_timeout`) turns the hang into a timeout that
-   the existing retry-then-fall-back rule handles. Budget for attempts x deadline (scenario 12).
+   the existing retry-then-fall-back rule handles. Budget for attempts x deadline (scenario 12),
+   and give timeouts fewer attempts than errors: a hang rarely clears on retry.
 9. **Let a person make the business call.** Whether to ship a partial answer, or nothing, is not
    the model's decision. `interrupt()` pauses the run in the checkpoint, so it costs nothing
    while it waits and survives for as long as the checkpoint does; `Command(resume=...)` on the

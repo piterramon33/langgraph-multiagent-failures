@@ -9,7 +9,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy
 
 from .agents import Deps, make_nodes
-from .faults import TransientAgentError
+from .faults import AgentTimeoutError, TransientAgentError
 from .state import PipelineState
 
 
@@ -37,14 +37,14 @@ def build_graph(deps: Deps, checkpointer=None, persistent: bool = True):
 
     retry = None
     if res.retry:
-        retry = RetryPolicy(
-            max_attempts=res.max_attempts,
-            initial_interval=0.05,
-            backoff_factor=2.0,
-            jitter=False,  # deterministic demo output
+        common = dict(initial_interval=0.05, backoff_factor=2.0, jitter=False)  # deterministic demo
+        # LangGraph applies the first policy whose retry_on matches, so timeouts (a subclass of
+        # TransientAgentError) must come first to get their own, smaller attempt limit.
+        retry = [
+            RetryPolicy(max_attempts=res.timeout_attempts, retry_on=AgentTimeoutError, **common),
             # Explicit on purpose: the default retry_on skips RuntimeError, ValueError, OSError...
-            retry_on=TransientAgentError,
-        )
+            RetryPolicy(max_attempts=res.max_attempts, retry_on=TransientAgentError, **common),
+        ]
 
     g = StateGraph(PipelineState)
     g.add_node("planner", planner, retry_policy=retry)

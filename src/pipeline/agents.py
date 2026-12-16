@@ -47,6 +47,10 @@ class Resilience:
     isolate: bool = True  # catch errors inside the node and fall back instead of crashing
     recover: bool = True  # judge may send failed / low-quality subtasks to a fallback worker
     max_attempts: int = 3  # RetryPolicy attempts, including the first
+    # Attempts for a call that missed its deadline. Fewer than for errors: an error is often a
+    # blip, but a backend that hung once usually hangs again, and every retry waits the full
+    # deadline (90 s on Claude). The default 2 allows one retry for a one-off network stall.
+    timeout_attempts: int = 2
     max_rounds: int = 2  # judge rounds (1 = no recovery round)
     pass_score: int = 6  # judge score below this means "redo"
     min_usable: int = 2  # fewest good results for a degraded-but-accepted answer
@@ -100,14 +104,16 @@ def make_nodes(d: Deps):
     def retry_or_fall_back(agent: str, err: TransientAgentError, attempt: int) -> bool:
         """For a transient error: True = re-raise (RetryPolicy retries, or the run crashes),
         False = retries are used up and the caller should fall back."""
-        if res.retry and attempt < res.max_attempts:
+        limit = res.timeout_attempts if isinstance(err, AgentTimeoutError) else res.max_attempts
+        if res.retry and attempt < limit:
             trace(agent, f"FAIL (transient) {err} -> raising so RetryPolicy retries this node only")
             return True
         if not res.isolate:
             why = "retries exhausted" if res.retry else "no retry policy"
             trace(agent, f"FAIL (transient) {err} -> {why}, error propagates")
             return True
-        trace(agent, f"FAIL (transient) {err} -> retries exhausted after {attempt} attempt(s), falling back")
+        kind = " (timeouts get fewer)" if isinstance(err, AgentTimeoutError) else ""
+        trace(agent, f"FAIL (transient) {err} -> retries exhausted after {attempt} attempt(s){kind}, falling back")
         return False
 
     def run_of(config: RunnableConfig) -> str:
