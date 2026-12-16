@@ -485,6 +485,50 @@ Two things are only visible with a real model:
  33.92s  judge            verdict: APPROVE_UNREVIEWED - All subtasks passed automatic checks, but the LLM judge was down: quality was NOT reviewed.
 ```
 
+### Real output: Claude on scenarios 12-13
+
+```
+scenario  final verdict  scores (by subtask)  calls per agent                                                            cost    time
+hung      approve        8 / 7 / 8            planner=1, worker-1=1, worker-2=1, worker-3=3, fallback-worker=1, judge=2  $0.136  312.34s
+human     approve        9 / 8 / 7            planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=4, judge=3  $0.167   68.12s
+```
+
+**`hung`: the deadline is what lets the run finish, and on Claude it costs minutes.** A real
+model call can legitimately take tens of seconds, so the deadline can't go below 90 s
+(`ClaudeLLM.min_timeout`). Three abandoned attempts are 4.5 minutes of waiting before the
+fallback worker gets the section. The waiting costs time but no tokens: worker-3 never answered,
+so it has no line in the cost breakdown.
+
+```
+ 13.43s  worker-3         start 'people_and_rollout' (attempt 1)
+ 21.52s  worker-1         done 'use_case_assessment' (1601 chars)
+ 22.96s  worker-2         done 'tech_and_vendor_plan' (1902 chars)
+103.68s  worker-3         FAIL (transient) worker-3: no answer after 90s, call abandoned -> raising so RetryPolicy retries this node only
+193.78s  worker-3         FAIL (transient) worker-3: no answer after 90s, call abandoned -> raising so RetryPolicy retries this node only
+284.43s  worker-3         FAIL (transient) worker-3: no answer after 90s, call abandoned -> retries exhausted after 3 attempt(s), falling back
+284.43s  judge            round 1: 2/3 usable results; failed: ['people_and_rollout']
+293.10s  fallback-worker  start 'people_and_rollout' (attempt 1, given 2 passed section(s) as context)
+312.33s  judge            verdict: APPROVE - All subtasks passed review.
+```
+
+Workers 1 and 2 were done at 23 s; the run ended at 312 s. If a hang is a known risk, a retry
+policy with fewer attempts for timeouts than for errors is the cheap fix: retrying a call that
+hung rarely helps.
+
+**`human`: the person's answer bought the best sections of the run.** After two failed rounds the
+judge said REJECT and the run paused. The scripted answer `retry` sent only the two missing
+sections to the fallback worker, which scored them 9 and 8, above the section that never
+failed (7):
+
+```
+ 43.11s  judge            verdict: REJECT - Only 1/3 usable results; below the minimum of 2.
+ 43.18s  runtime          PAUSED, waiting for a person: The judge says REJECT: Only 1/3 usable results; below the minimum of 2. What should happen?
+ 43.20s  human            answers 'retry' -> graph.invoke(Command(resume='retry'), same thread)
+ 43.29s  human            RETRY -> sending ['use_case_assessment', 'tech_vendor_evaluation'] to the fallback worker (round 3)
+ 53.76s  judge            round 3: 3/3 usable results
+ 68.11s  judge            verdict: APPROVE - All subtasks passed review.
+```
+
 ## What to take away
 
 1. **Parallel branches share a fate by default.** LangGraph supersteps are transactional: if one
