@@ -13,7 +13,7 @@ import re
 import time
 from typing import Optional, Protocol
 
-from .faults import PermanentAgentError, TransientAgentError
+from .faults import AgentTimeoutError, PermanentAgentError, TransientAgentError
 from .usage import UsageMeter
 from .state import JudgeReport, Plan, ResultScore, Section, SubTask, WorkerResult
 
@@ -24,8 +24,10 @@ class LLM(Protocol):
 
     def plan(self, task: str) -> Plan: ...
 
+    # ``timeout``: the worker's deadline, in seconds. A backend that can cut its own request
+    # (ClaudeLLM) closes the connection when it passes; the stub ignores it.
     def work(self, task: str, subtask: SubTask, feedback: Optional[str],
-             context: Optional[list[Section]] = None) -> str: ...
+             context: Optional[list[Section]] = None, timeout: Optional[float] = None) -> str: ...
 
     def judge(self, task: str, subtasks: list[SubTask], results: list[WorkerResult]) -> JudgeReport: ...
 
@@ -96,7 +98,7 @@ class StubLLM:
         return template_plan(task)
 
     def work(self, task: str, subtask: SubTask, feedback: Optional[str],
-             context: Optional[list[Section]] = None) -> str:
+             context: Optional[list[Section]] = None, timeout: Optional[float] = None) -> str:
         time.sleep(self.latency)
         redo = " (revised after judge feedback)" if feedback else ""
         fits = (" It reuses the choices already made in: "
@@ -130,6 +132,9 @@ class ClaudeLLM:
     meter: Optional[UsageMeter] = None  # set per run; records tokens of every response
     # A worker call takes ~10-25 s, so a scenario's short demo deadline is raised to this.
     min_timeout = 90.0
+    # The deadline is the SDK's request timeout, so the SDK closes the connection itself. The
+    # graph's own deadline thread waits this much longer, as a backstop that rarely fires.
+    timeout_grace = 5.0
 
     def __init__(self, model: Optional[str] = None):
         import anthropic  # lazy: the stub path must work without network or credentials
@@ -149,7 +154,11 @@ class ClaudeLLM:
                 fallbacks="default",  # server-side fallback model if a request is refused
                 **kwargs,
             )
-        except (a.RateLimitError, a.InternalServerError, a.APITimeoutError, a.APIConnectionError) as e:
+        except a.APITimeoutError as e:  # before APIConnectionError, its parent class
+            # The SDK gave up and closed the connection: the request is cut, not left running.
+            # Typed as a timeout so it gets the timeout retry limit, not the one for errors.
+            raise AgentTimeoutError(f"no response within the deadline, request closed ({type(e).__name__})") from e
+        except (a.RateLimitError, a.InternalServerError, a.APIConnectionError) as e:
             raise TransientAgentError(f"{type(e).__name__}: {e}") from e
         except a.APIStatusError as e:  # 400/401/403/404 ... retrying will not help
             raise PermanentAgentError(f"{type(e).__name__}: {e}") from e
@@ -187,7 +196,7 @@ class ClaudeLLM:
         return plan
 
     def work(self, task: str, subtask: SubTask, feedback: Optional[str],
-             context: Optional[list[Section]] = None) -> str:
+             context: Optional[list[Section]] = None, timeout: Optional[float] = None) -> str:
         prompt = f"Overall task: {task}\n\nYour subtask: {subtask.title}\n{subtask.instructions}"
         if context:
             sections = "\n\n".join(f'<section title="{c["title"]}">\n{c["output"]}\n</section>'
@@ -198,8 +207,9 @@ class ClaudeLLM:
                        f"placeholders.\n\n{sections}")
         if feedback:
             prompt += f"\n\nA previous attempt was rejected. Feedback to address:\n{feedback}"
+        client = self.client if timeout is None else self.client.with_options(timeout=timeout)
         response = self._call(
-            self.client.beta.messages.create,
+            client.beta.messages.create,
             max_tokens=4000,
             system="You are a specialist worker. Answer only your subtask, in under 200 words.",
             messages=[{"role": "user", "content": prompt}],

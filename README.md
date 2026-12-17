@@ -510,8 +510,10 @@ plan and new sections from Claude, not because of the change.
 **`hung`: the deadline is what lets the run finish, and on Claude it costs minutes.** A real
 model call can legitimately take tens of seconds, so the deadline can't go below 90 s
 (`ClaudeLLM.min_timeout`). Three abandoned attempts are 4.5 minutes of waiting before the
-fallback worker gets the section. The waiting costs time but no tokens: worker-3 never answered,
-so it has no line in the cost breakdown.
+fallback worker gets the section. The waiting costs time but no tokens: in this scenario the hang
+is simulated before the request, so worker-3 never sent one and has no line in the cost
+breakdown. A real request that runs past the deadline is cut off: see "A missed deadline closes
+the request" in the notes.
 
 ```
  13.43s  worker-3         start 'people_and_rollout' (attempt 1)
@@ -624,10 +626,29 @@ scripts/make_gif.py  redraws docs/demo.gif from a real run (needs Pillow: pip in
   scenario 3. With it, a planner or judge failure crashes the run too; the tests cover both.
 - With Claude, each scenario takes roughly 30-90 s and a handful of model calls; the judge is the
   slowest step. With the stub, all thirteen run in about 22 s.
-- The worker deadline runs the call in a daemon thread and stops waiting when time is up.
-  Python can't kill a thread, so the late call is *abandoned*: the simulated hang stops, but a
-  real HTTP request would finish (and be billed) in the background. With Claude the 2 s demo
-  deadline is raised to 90 s (`ClaudeLLM.min_timeout`), since a real worker call takes 10-25 s.
+- **A missed deadline closes the request.** The worker's deadline is also passed to the backend,
+  and `ClaudeLLM` makes it the SDK's request timeout (`client.with_options(timeout=...)`). When
+  it passes, the SDK closes the HTTP connection itself and raises `APITimeoutError`, mapped to
+  `AgentTimeoutError` so it gets the timeout retry limit. The graph's own deadline thread waits
+  5 s longer (`ClaudeLLM.timeout_grace`) as a backstop: Python can't kill a thread, so that path
+  can only *abandon* a call, which is what the simulated hang uses. Two tests point the real SDK
+  at a local server that never answers and check that it sees the client hang up at the
+  deadline, and that no thread is left behind. On Claude, one worker call with a 3 s deadline:
+
+  ```
+  deadline=3.0: AgentTimeoutError after 5.3s: no response within the deadline, request closed (APITimeoutError)
+  deadline=None: answered in 11.6s (1888 chars)
+  threads alive: []
+  ```
+
+  It took 5.3 s, not 3: the SDK's timeout applies to each phase (connect, send, each wait for
+  data), not to the whole request, so a slow TLS handshake adds to it. The backstop bounds the
+  total at deadline + 5 s. With Claude the 2 s demo deadline is raised to 90 s
+  (`ClaudeLLM.min_timeout`), since a real worker call takes 10-25 s.
+- What a cut request costs isn't documented: closing the connection stops this process from
+  waiting, but the API docs don't say whether generation, and billing, stop on the server too.
+  A cut request returns no usage, so the cost meter records nothing for it and the README's cost
+  lines may under-count; the Console has the billed amount.
 - On Windows, clone to a short path (e.g. `C:\code\...`). Deep folders can exceed the 260-char
   path limit when pip unpacks native packages.
 - Tested with: Python 3.12 / 3.13, langgraph 1.2.25, langgraph-checkpoint 4.3.2,

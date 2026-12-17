@@ -65,8 +65,9 @@ def call_with_deadline(fn, timeout: float, abandon: threading.Event, who: str):
     """Run ``fn`` in a daemon thread and stop waiting after ``timeout`` seconds.
 
     Python can't kill a thread, so a late call is *abandoned*: ``abandon`` is set so a call
-    that checks it can stop, and nothing it returns afterwards is used. (A real HTTP request
-    would still finish, and be billed, in the background.)"""
+    that checks it can stop, and nothing it returns afterwards is used. That is why the backend
+    gets the deadline too: ClaudeLLM makes it the SDK's request timeout, so the SDK closes the
+    connection itself, and this thread only waits a little longer as a backstop."""
     box: dict = {}
 
     def target():
@@ -100,6 +101,9 @@ def make_nodes(d: Deps):
     timeout = res.worker_timeout
     if timeout is not None:
         timeout = max(timeout, getattr(llm, "min_timeout", 0.0))
+    # Extra wait before the backstop abandons a call, so a backend that times out its own
+    # request (and closes the connection) always gets there first.
+    grace = getattr(llm, "timeout_grace", 0.0)
 
     def retry_or_fall_back(agent: str, err: TransientAgentError, attempt: int) -> bool:
         """For a transient error: True = re-raise (RetryPolicy retries, or the run crashes),
@@ -173,7 +177,7 @@ def make_nodes(d: Deps):
                 if abandon.wait(faults.faults[name].hang_seconds):
                     return ""  # abandoned by the deadline; the node has moved on
             with meter.agent(name):  # usage is attributed per thread, so enter it here
-                return llm.work(inp["task"], st, inp["feedback"], ctx or None)
+                return llm.work(inp["task"], st, inp["feedback"], ctx or None, timeout=timeout)
 
         try:
             if fault in ("transient", "permanent"):
@@ -185,7 +189,7 @@ def make_nodes(d: Deps):
             elif timeout is None:
                 output = call()
             else:
-                output = call_with_deadline(call, timeout, abandon, name)
+                output = call_with_deadline(call, timeout + grace, abandon, name)
         except TransientAgentError as e:
             if retry_or_fall_back(name, e, attempt):
                 raise

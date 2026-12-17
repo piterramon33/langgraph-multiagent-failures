@@ -183,9 +183,9 @@ class SpyLLM(StubLLM):
         super().__init__(latency=0.05)
         self.calls = []
 
-    def work(self, task, subtask, feedback, context=None):
+    def work(self, task, subtask, feedback, context=None, timeout=None):
         self.calls.append((subtask.id, feedback, context))
-        return super().work(task, subtask, feedback, context)
+        return super().work(task, subtask, feedback, context, timeout)
 
 
 def test_generic_output_is_caught_and_redone_with_the_passed_sections_as_context():
@@ -245,9 +245,9 @@ class MeteredStub(StubLLM):
         self._bill()
         return super().plan(task)
 
-    def work(self, task, subtask, feedback, context=None):
+    def work(self, task, subtask, feedback, context=None, timeout=None):
         self._bill()
-        return super().work(task, subtask, feedback, context)
+        return super().work(task, subtask, feedback, context, timeout)
 
     def judge(self, task, subtasks, results):
         self._bill()
@@ -365,6 +365,122 @@ def test_a_slow_backend_raises_the_deadline_instead_of_timing_out_every_call(llm
 def test_usage_is_still_attributed_when_calls_run_under_a_deadline():
     out = run_adhoc(MeteredStub(latency=0.05), {}, Resilience(worker_timeout=5.0))
     assert {a: u.calls for a, u in out.usage.items()} == ONE_EACH
+
+
+# -- a missed deadline closes the real request -------------------------------------
+
+
+class SilentServer:
+    """A local HTTP server that reads each request and never answers. It records how long each
+    connection stayed open, so a test can see when the client hung up."""
+
+    def __init__(self):
+        import socket
+        import threading
+
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen()
+        self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}"
+        self.requests = 0
+        self.closed_after: list[float] = []  # seconds each connection stayed open
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        import threading
+
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return  # server closed
+            self.requests += 1
+            threading.Thread(target=self._hold, args=(conn,), daemon=True).start()
+
+    def _hold(self, conn):
+        import socket
+        import time
+
+        t0 = time.perf_counter()
+        conn.settimeout(30)
+        try:
+            while conn.recv(65536):  # the request, then b"" once the client closes
+                pass
+        except socket.timeout:
+            return  # the client never hung up
+        except OSError:
+            pass  # a reset is a hang-up too
+        finally:
+            conn.close()
+        self.closed_after.append(time.perf_counter() - t0)
+
+    def wait_closed(self, n, limit=5.0):
+        import time
+
+        end = time.perf_counter() + limit
+        while len(self.closed_after) < n and time.perf_counter() < end:
+            time.sleep(0.02)
+        return self.closed_after
+
+
+@pytest.fixture
+def silent_claude(monkeypatch):
+    """A real ClaudeLLM (real SDK, real HTTP) pointed at the silent local server."""
+    from pipeline.llm import ClaudeLLM
+
+    server = SilentServer()
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", server.url)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-for-local-server")  # never leaves the machine
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    yield ClaudeLLM(), server
+    server.sock.close()
+
+
+def test_a_claude_request_is_closed_when_its_deadline_passes(silent_claude):
+    import time
+
+    from pipeline.faults import AgentTimeoutError
+    from pipeline.state import SubTask
+
+    claude, server = silent_claude
+    st = SubTask(id="plan", title="Plan", instructions="Write the plan.")
+    t0 = time.perf_counter()
+    with pytest.raises(AgentTimeoutError, match="request closed"):
+        claude.work("task", st, None, timeout=0.5)
+    assert time.perf_counter() - t0 < 3
+    # The server saw the client hang up at about the deadline: the request is cut, not left open.
+    closed = server.wait_closed(1)
+    assert len(closed) == 1 and 0.4 <= closed[0] < 3
+
+
+def test_a_worker_past_its_deadline_closes_each_request_and_leaves_no_thread(silent_claude):
+    import threading
+
+    claude, server = silent_claude
+
+    class SilentWorker3(StubLLM):
+        """The stub, except subtask 'plan' goes to the silent server for its first two calls."""
+
+        min_timeout = 0.0
+        timeout_grace = 1.0  # like ClaudeLLM: the backstop waits a little longer than the SDK
+
+        def __init__(self):
+            super().__init__(latency=0.05)
+            self.sent = 0
+
+        def work(self, task, subtask, feedback, context=None, timeout=None):
+            if subtask.id == "plan" and self.sent < 2:
+                self.sent += 1
+                return claude.work(task, subtask, feedback, context, timeout=timeout)
+            return super().work(task, subtask, feedback, context, timeout)
+
+    out = run_adhoc(SilentWorker3(), {}, Resilience(worker_timeout=0.5))
+    assert out.decision == "approve"
+    assert out.calls["worker-3"] == 2 and out.calls["fallback-worker"] == 1  # timeout_attempts
+    fails = [e.message for e in out.events if e.agent == "worker-3" and "FAIL" in e.message]
+    assert len(fails) == 2 and all("request closed" in m for m in fails)  # not the backstop
+    assert server.requests == 2 and len(server.wait_closed(2)) == 2
+    assert not [t for t in threading.enumerate() if t.name == "worker-3-call" and t.is_alive()]
 
 
 # -- a person decides -----------------------------------------------------------
@@ -509,8 +625,9 @@ def test_crash_and_resume_in_two_real_processes(tmp_path):
     second = subprocess.run(cli + ["--resume", run_id], capture_output=True, text=True,
                             encoding="utf-8", env=env, timeout=120)
     assert second.returncode == 0, second.stderr
-    assert "calls per agent: worker-2=1, judge=1" in second.stdout
-    assert "APPROVE" in second.stdout
+    both = f"--- first process ---\n{first.stdout}\n--- second process ---\n{second.stdout}"
+    assert "calls per agent: worker-2=1, judge=1" in second.stdout, both
+    assert "APPROVE" in second.stdout, both
 
 
 # -- LangGraph Studio graphs ---------------------------------------------------
