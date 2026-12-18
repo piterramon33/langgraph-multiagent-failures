@@ -46,6 +46,9 @@ def show(console: Console, out: Outcome, show_report: bool) -> None:
     console.print(f"\n[bold]calls per agent:[/bold] {calls}   [bold]wall time:[/bold] {out.elapsed:.2f}s")
     if out.usage:
         console.print(f"[bold]tokens and est. cost (list prices):[/bold] {fmt_usage(out.usage)}")
+    if out.runs:
+        for i, calls in enumerate(out.runs, start=1):
+            console.print(f"  run {i}: {fmt_calls(calls)}")
     if out.crashed:
         console.print(f"[red]crashed on first run:[/red] {out.crash_error}")
     v = (out.state or {}).get("verdict")

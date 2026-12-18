@@ -1,7 +1,7 @@
 # LangGraph multi-agent pipeline: what happens when one agent fails?
 
 A **planner** splits a task into three subtasks, **three workers** run them **in parallel**, and a
-**judge** reviews the output. The point of the repo is not the happy path. It runs thirteen
+**judge** reviews the output. The point of the repo is not the happy path. It runs fourteen
 scenarios that break one agent in different ways (a worker, the planner or the judge) and
 shows, with timestamps and call counts, what LangGraph does in each case and which defense
 fixes it.
@@ -66,7 +66,7 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
 pip install -e ".[dev]"
 
-python -m pipeline                          # all 13 scenarios, offline stub LLM
+python -m pipeline                          # all 14 scenarios, offline stub LLM
 python -m pipeline --scenario judge_down    # just one
 python -m pipeline --scenario degraded --report   # also print the final report
 python -m pipeline --scenario human --human accept  # answer the pause yourself
@@ -89,7 +89,7 @@ the fault injector, so the scenarios behave the same with either backend.
 
 ### Watch it in LangGraph Studio
 
-`langgraph.json` registers each of the thirteen scenarios as its own graph, so you can watch the
+`langgraph.json` registers each of the fourteen scenarios as its own graph, so you can watch the
 planner fan out to three workers, see a worker fail, and follow the recovery round step by step:
 
 ```bash
@@ -113,12 +113,16 @@ for example `{"task": "Plan an AI rollout for a 40-person firm"}`. Notes:
 - The server takes its own persistence, so these graphs compile without the `InMemorySaver`
   the CLI uses.
 
-Checked locally with `langgraph dev` (langgraph-api 0.20.3): all thirteen graphs load; `recover`,
+Checked locally with `langgraph dev` (langgraph-api 0.20.3): the first thirteen graphs load; `recover`,
 `transient` (twice), `judge_down` and `hung` end `approve`, `approve`, `approve_unreviewed` and
 `approve`; `crash` stops with worker-2's `PermanentAgentError`; `human` pauses at `human_review`,
 and resuming it with `retry` gives `approve`, with `accept` gives `approve_degraded`.
+`breaker` was added later and only checked by the tests, not in a live `langgraph dev`. Its
+breaker lives as long as the server, on the real clock: start it a few times to see it open,
+and wait out the 30 s cooldown for the probe (its backend never recovers there, so the probe
+fails and the breaker opens again).
 
-## The thirteen scenarios
+## The fourteen scenarios
 
 | # | Scenario | What breaks | What LangGraph does | Defense shown | Final verdict |
 |---|----------|-------------|---------------------|---------------|---------------|
@@ -135,6 +139,7 @@ and resuming it with `retry` gives `approve`, with `accept` gives `approve_degra
 | 11 | `inconsistent` | worker-3 writes a fluent plan full of placeholders (`[Tool X]`) that ignores the other sections | nothing - the graph thinks it worked | judge scores sections *against each other*; the fallback worker gets the sections that passed as context | approve |
 | 12 | `hung` | worker-3's call never returns: no error, no answer | nothing raises, so the judge (which runs only after every branch) would wait forever | a 2 s deadline per worker call turns the hang into a timeout: retried, then the fallback worker covers it | approve |
 | 13 | `human` | 2 of 3 workers and the fallback's first try fail, so the judge would reject | without a person in the loop the run just ends with `reject` | `interrupt()` pauses the run in the checkpoint and asks a person: retry, accept or cancel; the answer resumes it with `Command(resume=...)` | approve (after `retry`) |
+| 14 | `breaker` | worker-2's backend is down for four runs in a row (every call fails) | each new run retries the dead backend 3 times from scratch | a circuit breaker shared across runs: after 2 failed runs it skips the call (straight to the fallback); after a 30 s cooldown one probe, with no retries, finds it back and closes it |
 
 ### Real output: the crash scenario
 
@@ -271,7 +276,49 @@ runs.sqlite` leaves the run waiting for a person; days later,
 the judge run. Resuming a finished run does nothing. A resumed run starts with every simulated
 backend fixed, as if the operator repaired it before restarting.
 
-### Real output: summary of all thirteen
+### Real output: the breaker scenario
+
+`python -m pipeline --scenario breaker` runs one graph five times in a row, as a service would.
+Each run is its own thread; the circuit breaker is the only thing they share. Time between runs
+is a simulated clock, so the 30 s cooldown passes without waiting:
+
+```
+  0.00s  runtime          === run 1/5 (thread breaker-a1c669c4) ===
+  0.81s  worker-2         FAIL (transient) worker-2: HTTP 429 rate limited (simulated, attempt 3) -> retries exhausted after 3 attempt(s), falling back
+  2.21s  runtime          === run 2/5 (thread breaker-c2424a2c) ===
+  3.06s  worker-2         FAIL (transient) worker-2: HTTP 429 rate limited (simulated, attempt 3) -> retries exhausted after 3 attempt(s), falling back
+  3.06s  worker-2         breaker OPENS for worker-2: calls skipped for the next 30s
+  4.38s  runtime          === run 3/5 (thread breaker-ce86b56e) ===
+  4.86s  worker-2         breaker OPEN: worker-2's backend failed 2 runs in a row; call skipped, next probe in 29s -> failure record, no retries
+  5.65s  fallback-worker  start 'risks' (attempt 1, given 2 passed section(s) as context)
+  ...
+  8.44s  operator         30s later (simulated clock)
+  8.44s  operator         the backend is back up
+  8.44s  runtime          === run 5/5 (thread breaker-635fbc94) ===
+  8.93s  worker-2         start 'risks' (attempt 1, breaker probe: one try, no retries)
+  9.44s  worker-2         breaker CLOSED: the probe worked, worker-2's backend is back
+  9.76s  judge            verdict: APPROVE - All subtasks passed review.
+calls per agent: planner=5, worker-1=5, worker-2=7, worker-3=5, fallback-worker=4, judge=9
+  run 1: planner=1, worker-1=1, worker-2=3, worker-3=1, fallback-worker=1, judge=2
+  run 2: planner=1, worker-1=1, worker-2=3, worker-3=1, fallback-worker=1, judge=2
+  run 3: planner=1, worker-1=1, worker-3=1, fallback-worker=1, judge=2
+  run 4: planner=1, worker-1=1, worker-3=1, fallback-worker=1, judge=2
+  run 5: planner=1, worker-1=1, worker-2=1, worker-3=1, judge=1
+```
+
+worker-2 made 7 calls instead of 13 (3 per failed run, then 1). That's the whole saving: the
+breaker stops the calls to the dead backend and their waits, here three attempts with backoff
+or, with a deadline, up to two 90 s timeouts per run. It doesn't save the judge's round: an
+open breaker still hands back a failed section, which the judge sends to the fallback worker,
+so runs 3-4 cost the same two judge rounds as runs 1-2.
+
+The breaker counts outcomes, not attempts: a run whose retries all failed is one failure, and
+any answer resets the count, even a bad one (bad output is the judge's job, not an outage).
+The probe gets one try and no retries, so checking a backend that is still down costs a single
+call. The state lives in this process's memory; several processes would need a shared store
+(Redis, a database row) to agree on it.
+
+### Real output: summary of all fourteen
 
 ```
 scenario           crashed?        final verdict       calls per agent
@@ -288,6 +335,7 @@ judge_down         no              approve_unreviewed  planner=1, worker-1=1, wo
 inconsistent       no              approve             planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=1, judge=2
 hung               no              approve             planner=1, worker-1=1, worker-2=1, worker-3=2, fallback-worker=1, judge=2
 human              paused -> retry  approve             planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=4, judge=3
+breaker            no              approve             planner=5, worker-1=5, worker-2=7, worker-3=5, fallback-worker=4, judge=9
 ```
 
 The call counts are the proof: retries and resumes touch only the agent that failed. In `crash`,
@@ -596,6 +644,10 @@ failed (7):
    while it waits and survives for as long as the checkpoint does; `Command(resume=...)` on the
    same thread continues it, and a "retry" re-runs only the gaps. The verdict records who
    decided, so a human override is never mistaken for the judge's verdict (scenario 13).
+10. **Remember failures across runs.** Retries fix one call; they make every new run pay again
+    for a backend that is down. A circuit breaker opens after a few failed runs in a row, sends
+    work straight to the fallback, and lets a single probe check the backend after a cooldown
+    (scenario 14).
 
 ## Layout
 
@@ -603,11 +655,12 @@ failed (7):
 src/pipeline/
   state.py      graph state, Pydantic schemas, results reducer keyed by subtask id
   faults.py     failure taxonomy + thread-safe fault injector (also counts calls per agent)
+  breaker.py    circuit breaker shared across runs (closed / open / half-open), injectable clock
   llm.py        StubLLM (offline), ClaudeLLM (Anthropic SDK, structured outputs), and the
                 model-free fallbacks: template_plan, rule_based_review
   agents.py     planner, worker, judge, routing; one retry-then-fall-back rule; Resilience switches
   graph.py      StateGraph wiring, Send fan-out, RetryPolicy on every node, InMemorySaver or SqliteSaver
-  scenarios.py  the thirteen scenarios and the runner (crash -> resume, pause -> answer)
+  scenarios.py  the fourteen scenarios and the runner (crash -> resume, pause -> answer, runs in a row)
   studio.py     one graph per scenario for LangGraph Studio / `langgraph dev`
   trace.py      timestamped event log
   usage.py      tokens and estimated cost per agent (list prices, fallback attempts priced per model)
@@ -625,7 +678,8 @@ scripts/make_gif.py  redraws docs/demo.gif from a real run (needs Pillow: pip in
 - The naive graph (`Resilience(retry=False, isolate=False, recover=False)`) is kept on purpose for
   scenario 3. With it, a planner or judge failure crashes the run too; the tests cover both.
 - With Claude, each scenario takes roughly 30-90 s and a handful of model calls; the judge is the
-  slowest step. With the stub, all thirteen run in about 22 s.
+  slowest step. With the stub, the first thirteen run in about 22 s; `breaker` runs five times
+  in a row and adds about 10 s.
 - **A missed deadline closes the request.** The worker's deadline is also passed to the backend,
   and `ClaudeLLM` makes it the SDK's request timeout (`client.with_options(timeout=...)`). When
   it passes, the SDK closes the HTTP connection itself and raises `APITimeoutError`, mapped to

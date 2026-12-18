@@ -9,6 +9,9 @@ watch the planner, the parallel workers, the judge and the recovery round as the
   ``PIPELINE_LLM=claude`` (and an Anthropic credential) to run the agents on Claude.
 * ``crash`` uses the naive graph on purpose: the run stops with the error. Studio has no
   "fix the backend" step, so it shows the crash and the checkpoint, not the resume.
+* ``breaker`` keeps its breaker for as long as the server runs, on the real clock: start it
+  a few times to see it open, then wait out the 30 s cooldown for the probe. Its backend
+  never comes back here, so the probe fails and the breaker opens again.
 
 Absolute imports on purpose: the server loads this file by its path, not as ``pipeline.studio``.
 """
@@ -19,6 +22,7 @@ import os
 from dataclasses import replace
 
 from pipeline.agents import Deps
+from pipeline.breaker import CircuitBreaker
 from pipeline.faults import FaultInjector
 from pipeline.graph import build_graph
 from pipeline.llm import LLM, ClaudeLLM, StubLLM
@@ -38,7 +42,8 @@ INJECTORS: dict[str, FaultInjector] = {}
 def _graph(key: str):
     sc = SCENARIOS[key]
     INJECTORS[key] = faults = FaultInjector(faults={k: replace(v) for k, v in sc.faults.items()})
-    deps = Deps(llm=_llm(), faults=faults, trace=Tracer(), resilience=sc.resilience)
+    deps = Deps(llm=_llm(), faults=faults, trace=Tracer(), resilience=sc.resilience,
+                breaker=CircuitBreaker(sc.resilience.breaker_threshold, sc.resilience.breaker_cooldown))
     return build_graph(deps, persistent=False)
 
 
@@ -55,3 +60,4 @@ judge_down = _graph("judge_down")
 inconsistent = _graph("inconsistent")
 hung = _graph("hung")
 human = _graph("human")
+breaker = _graph("breaker")

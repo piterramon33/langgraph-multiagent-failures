@@ -1,5 +1,7 @@
 """Every scenario is asserted on behavior: verdict, who ran how often, and what the report says."""
 
+from dataclasses import replace
+
 import pytest
 
 from pipeline.agents import Resilience
@@ -628,6 +630,73 @@ def test_crash_and_resume_in_two_real_processes(tmp_path):
     both = f"--- first process ---\n{first.stdout}\n--- second process ---\n{second.stdout}"
     assert "calls per agent: worker-2=1, judge=1" in second.stdout, both
     assert "APPROVE" in second.stdout, both
+
+
+# -- circuit breaker across runs ------------------------------------------------
+
+
+def test_breaker_opens_closes_and_allows_one_probe():
+    from pipeline.breaker import CircuitBreaker, ManualClock
+
+    clock = ManualClock()
+    b = CircuitBreaker(threshold=2, cooldown=30, clock=clock)
+    assert b.before_call("w") == "closed"
+    assert not b.record_failure("w")  # 1 of 2
+    assert b.record_failure("w")  # 2 of 2: opens
+    assert b.before_call("w") == "open" and b.remaining("w") == 30
+    clock.advance(29.9)
+    assert b.before_call("w") == "open"
+    clock.advance(0.1)
+    assert b.before_call("w") == "probe"
+    assert b.before_call("w") == "open"  # one probe at a time
+    assert b.record_failure("w")  # the probe failed: open again, for a new cooldown
+    assert b.remaining("w") == 30
+    clock.advance(30)
+    assert b.before_call("w") == "probe"
+    assert b.record_success("w")  # the probe worked: closed
+    assert b.before_call("w") == "closed" and b.failures("w") == 0
+
+
+def test_a_success_resets_the_count_so_only_failures_in_a_row_open_it():
+    from pipeline.breaker import CircuitBreaker
+
+    b = CircuitBreaker(threshold=2)
+    b.record_failure("w")
+    b.record_success("w")
+    assert not b.record_failure("w") and b.before_call("w") == "closed"
+
+
+def test_breaker_scenario_skips_the_dead_backend_then_probes_it():
+    out = run_scenario(SCENARIOS["breaker"], StubLLM(latency=0.05), quiet=True)
+    assert out.decision == "approve"
+    assert [r.get("worker-2", 0) for r in out.runs] == [3, 3, 0, 0, 1]
+    assert [r.get("fallback-worker", 0) for r in out.runs] == [1, 1, 1, 1, 0]
+    msgs = [e.message for e in out.events if e.agent == "worker-2"]
+    assert sum("breaker OPENS" in m for m in msgs) == 1
+    assert sum("call skipped" in m for m in msgs) == 2
+    assert any("breaker CLOSED" in m for m in msgs)
+
+
+def test_without_the_breaker_every_run_pays_all_its_retries():
+    sc = replace(SCENARIOS["breaker"], resilience=Resilience())
+    out = run_scenario(sc, StubLLM(latency=0.05), quiet=True)
+    assert [r.get("worker-2", 0) for r in out.runs] == [3, 3, 3, 3, 1]  # 13, not 7
+
+
+def test_a_failed_probe_is_not_retried_and_reopens_the_breaker():
+    sc = replace(SCENARIOS["breaker"], heal_before_run=None)  # the backend never comes back
+    out = run_scenario(sc, StubLLM(latency=0.05), quiet=True)
+    assert out.decision == "approve"  # the fallback still covers every run
+    assert out.runs[-1].get("worker-2") == 1  # the probe: one try, no retries
+    assert any("breaker OPENS again" in e.message for e in out.events)
+
+
+def test_bad_output_does_not_trip_the_breaker():
+    # The backend answered, even if the answer was junk: that's the judge's problem, not an outage.
+    sc = replace(SCENARIOS["breaker"], faults={"worker-2": Fault("bad_output")}, heal_before_run=None)
+    out = run_scenario(sc, StubLLM(latency=0.05), quiet=True)
+    assert [r.get("worker-2", 0) for r in out.runs] == [1, 1, 1, 1, 1]
+    assert not any("breaker" in e.message for e in out.events if e.agent == "worker-2")
 
 
 # -- LangGraph Studio graphs ---------------------------------------------------

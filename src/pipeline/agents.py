@@ -20,6 +20,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END
 from langgraph.types import Send, interrupt
 
+from .breaker import CircuitBreaker
 from .faults import AgentTimeoutError, FaultInjector, TransientAgentError
 from .llm import LLM, rule_based_review, template_plan
 from .state import PipelineState, Section, SubTask, Verdict, WorkerInput, WorkerResult
@@ -59,6 +60,12 @@ class Resilience:
     # then holds up its whole superstep, because the judge only runs once every branch is done.
     # A backend can raise it (``LLM.min_timeout``): real model calls are slower than the stub.
     worker_timeout: Optional[float] = None
+    # Circuit breaker per worker backend, shared by every run of the graph: after
+    # ``breaker_threshold`` failed runs in a row, skip that worker's calls for
+    # ``breaker_cooldown`` seconds, then let one probe call through.
+    breaker: bool = False
+    breaker_threshold: int = 2
+    breaker_cooldown: float = 30.0
 
 
 def call_with_deadline(fn, timeout: float, abandon: threading.Event, who: str):
@@ -94,10 +101,15 @@ class Deps:
     trace: Tracer
     resilience: Resilience
     meter: UsageMeter = field(default_factory=UsageMeter)
+    # Shared across runs, unlike everything else per run. None = make one if resilience.breaker.
+    breaker: Optional[CircuitBreaker] = None
 
 
 def make_nodes(d: Deps):
     llm, faults, trace, res, meter = d.llm, d.faults, d.trace, d.resilience, d.meter
+    breaker = None
+    if res.breaker:
+        breaker = d.breaker or CircuitBreaker(res.breaker_threshold, res.breaker_cooldown)
     timeout = res.worker_timeout
     if timeout is not None:
         timeout = max(timeout, getattr(llm, "min_timeout", 0.0))
@@ -161,14 +173,31 @@ def make_nodes(d: Deps):
     # -- worker (shared by the 3 parallel workers and the fallback worker) ---
     def run_worker(inp: WorkerInput, config: RunnableConfig) -> dict:
         name, st = inp["worker"], inp["subtask"]
+
+        def failure(err) -> dict:
+            return {"results": [WorkerResult(subtask_id=st.id, worker=name, status="failed",
+                                             output="", error=str(err), round=inp["round"])]}
+
+        # Before faults.check: a skipped call never reaches the backend, so it isn't counted.
+        gate = breaker.before_call(name) if breaker else "closed"
+        if gate == "open":
+            why = (f"breaker OPEN: {name}'s backend failed {breaker.failures(name)} runs in a row; "
+                   f"call skipped, next probe in {breaker.remaining(name):.0f}s")
+            trace(name, f"{why} -> failure record, no retries")
+            return failure(why)  # returned, not raised: RetryPolicy must not retry it
+
+        def tripped(err) -> None:
+            """One failed outcome for the breaker: retries are used up, or the probe failed."""
+            if breaker and breaker.record_failure(name):
+                again = "again " if gate == "probe" else ""
+                trace(name, f"breaker OPENS {again}for {name}: calls skipped for the next "
+                            f"{breaker.cooldown:g}s")
+
         attempt, fault = faults.check(name, st.id, run_of(config))
         ctx = inp.get("context") or []
         given = f", given {len(ctx)} passed section(s) as context" if ctx else ""
-        trace(name, f"start '{st.id}' (attempt {attempt}{given})")
-
-        def failure(err: Exception) -> dict:
-            return {"results": [WorkerResult(subtask_id=st.id, worker=name, status="failed",
-                                             output="", error=str(err), round=inp["round"])]}
+        probe = ", breaker probe: one try, no retries" if gate == "probe" else ""
+        trace(name, f"start '{st.id}' (attempt {attempt}{given}{probe})")
 
         abandon = threading.Event()
 
@@ -191,16 +220,25 @@ def make_nodes(d: Deps):
             else:
                 output = call_with_deadline(call, timeout + grace, abandon, name)
         except TransientAgentError as e:
+            if gate == "probe":  # one try only: a retried probe would hammer a dead backend
+                trace(name, f"FAIL (transient) {e} -> the probe failed")
+                tripped(e)
+                return failure(e)
             if retry_or_fall_back(name, e, attempt):
                 raise
+            tripped(e)
             return failure(e)
         except Exception as e:  # permanent errors, refusals, bugs
             if not res.isolate:
                 trace(name, f"CRASH {e} -> unhandled, the whole superstep aborts")
                 raise
             trace(name, f"FAIL (permanent) {e} -> isolated, returning a failure record")
+            tripped(e)
             return failure(e)
 
+        # The backend answered (even bad or generic output is an answer): reset the breaker.
+        if breaker and breaker.record_success(name):
+            trace(name, f"breaker CLOSED: the probe worked, {name}'s backend is back")
         trace(name, f"done '{st.id}' ({len(output)} chars)")
         return {"results": [WorkerResult(subtask_id=st.id, worker=name, status="ok",
                                          output=output, error=None, round=inp["round"])]}

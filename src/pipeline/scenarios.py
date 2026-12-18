@@ -1,9 +1,10 @@
-"""Eleven failure scenarios, each a different answer to "what happens when one agent fails?"."""
+"""Fourteen failure scenarios, each a different answer to "what happens when one agent fails?"."""
 
 from __future__ import annotations
 
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
@@ -11,6 +12,7 @@ from langgraph.types import Command
 from rich.console import Console
 
 from .agents import Deps, Resilience
+from .breaker import CircuitBreaker, ManualClock
 from .faults import Fault, FaultInjector
 from .graph import build_graph
 from .llm import LLM
@@ -33,6 +35,8 @@ class Scenario:
     fix_and_resume: Optional[str] = None  # agent to "repair" before resuming a crashed run
     human_answers: list[str] = field(default_factory=list)  # scripted answers to human_review pauses
     expect: str = "approve"
+    runs: int = 1  # >1: the same graph serves this many runs in a row (state shared: the breaker)
+    heal_before_run: Optional[int] = None  # every simulated backend is fixed before this run
 
 
 SCENARIOS: dict[str, Scenario] = {s.key: s for s in [
@@ -156,6 +160,21 @@ SCENARIOS: dict[str, Scenario] = {s.key: s for s in [
         resilience=Resilience(human_review=True),
         human_answers=["retry"],
     ),
+    Scenario(
+        key="breaker",
+        title="Backend down across runs -> circuit breaker",
+        story="worker-2's backend is down for four runs in a row and fails every call (a transient "
+              "error, so each run retries it 3 times). Run 5 comes after the backend is back. "
+              "Time between runs is a simulated clock.",
+        lesson="Retries help one call; a circuit breaker helps the next runs. After 2 runs in a row "
+               "failed, the breaker stops calling the dead backend: runs 3-4 skip worker-2 and go "
+               "straight to the fallback. After the cooldown, one probe call with no retries finds it "
+               "back up, and the breaker closes. worker-2: 7 calls instead of 13.",
+        faults={"worker-2": Fault("transient")},
+        resilience=Resilience(breaker=True),
+        runs=5,
+        heal_before_run=5,
+    ),
 ]}
 
 
@@ -173,6 +192,7 @@ class Outcome:
     answers: list[str] = field(default_factory=list)  # what the person answered, in order
     paused: bool = False  # still waiting for a person when the run returned
     thread_id: str = ""  # the run's id in the checkpointer: what --resume takes
+    runs: list[dict[str, int]] = field(default_factory=list)  # calls per agent, per run (series)
 
     @property
     def stopped(self) -> bool:
@@ -205,6 +225,8 @@ def run_scenario(sc: Scenario, llm: LLM, task: str = DEFAULT_TASK,
     resumed, and a pause gets the scenario's scripted answers. With a durable ``checkpointer``
     and ``resume_after_crash=False`` / ``answers=[]`` the run is left stopped or paused in the
     checkpoint instead, for ``resume_run`` (another process) to pick up."""
+    if sc.runs > 1:
+        return run_series(sc, llm, task, console, quiet, checkpointer)
     faults = FaultInjector(faults={k: replace(v) for k, v in sc.faults.items()})  # fresh copy
     tracer = Tracer(console=console, quiet=quiet)
     meter = UsageMeter()
@@ -237,6 +259,44 @@ def run_scenario(sc: Scenario, llm: LLM, task: str = DEFAULT_TASK,
     state, given, paused = answer_pauses(graph, config, state, scripted, tracer)
     return Outcome(sc, state, dict(faults.calls), time.perf_counter() - t0, tracer.events,
                    crashed, crash_error, tasks_at_crash, meter.snapshot(), given, paused, thread_id)
+
+
+def run_series(sc: Scenario, llm: LLM, task: str = DEFAULT_TASK,
+               console: Optional[Console] = None, quiet: bool = False,
+               checkpointer=None) -> Outcome:
+    """Run one graph ``sc.runs`` times in a row, as a service would serve requests. Each run
+    is its own thread, but the circuit breaker is shared, so what run 2 learned changes run 3.
+    The breaker reads a simulated clock, so its cooldown passes without waiting."""
+    res = sc.resilience
+    faults = FaultInjector(faults={k: replace(v) for k, v in sc.faults.items()})
+    tracer = Tracer(console=console, quiet=quiet)
+    meter = UsageMeter()
+    llm.meter = meter
+    clock = ManualClock()
+    breaker = CircuitBreaker(res.breaker_threshold, res.breaker_cooldown, clock=clock)
+    graph = build_graph(Deps(llm=llm, faults=faults, trace=tracer, resilience=res, meter=meter,
+                             breaker=breaker), checkpointer=checkpointer)
+    per_run: list[dict[str, int]] = []
+    state, thread_id = None, ""
+    t0 = time.perf_counter()
+    tracer.reset_clock()
+    for i in range(1, sc.runs + 1):
+        if i > 1:
+            # Runs come a second apart; the last one comes after a full cooldown, so it probes.
+            gap = res.breaker_cooldown if i == sc.runs else 1.0
+            clock.advance(gap)
+            tracer("operator", f"{gap:g}s later (simulated clock)")
+        if i == sc.heal_before_run:
+            for agent in list(faults.faults):
+                faults.clear(agent)
+            tracer("operator", "the backend is back up")
+        thread_id = f"{sc.key}-{uuid.uuid4().hex[:8]}"
+        tracer("runtime", f"=== run {i}/{sc.runs} (thread {thread_id}) ===")
+        before = Counter(faults.calls)
+        state = graph.invoke({"task": task}, {"configurable": {"thread_id": thread_id}})
+        per_run.append(dict(Counter(faults.calls) - before))
+    return Outcome(sc, state, dict(faults.calls), time.perf_counter() - t0, tracer.events,
+                   usage=meter.snapshot(), thread_id=thread_id, runs=per_run)
 
 
 def resume_run(thread_id: str, llm: LLM, checkpointer, answer: Optional[str] = None,
