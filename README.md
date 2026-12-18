@@ -601,6 +601,64 @@ failed (7):
  68.11s  judge            verdict: APPROVE - All subtasks passed review.
 ```
 
+### Real output: does the fallback worker write worse? 10 + 10 runs on Claude
+
+One run per scenario says little: the judge varies, and Claude writes a new plan each time.
+[`scripts/eval_fallback.py`](scripts/eval_fallback.py) runs `happy` and `recover` ten times
+each on Claude, with **one plan reused by every run**, so the three subtasks are the same.
+Then it compares section 2 written by worker-2 (`happy`) with section 2 written by the fallback
+worker after worker-2 failed (`recover`). Every run is saved to
+[`docs/eval/fallback.jsonl`](docs/eval/fallback.jsonl) as it finishes;
+`python scripts/eval_fallback.py --summary` rebuilds the table from it.
+
+```
+plan: 1. use_case_portfolio, 2. tech_and_vendors, 3. people_and_rollout
+
+happy: 10 runs (0 excluded: real errors)
+  decisions: {'approve': 10}; judge rounds: {2: 7, 1: 3}
+  section 1 by worker-1        mean 8.0, min 8, max 8, n 10  [8, 8, 8, 8, 8, 8, 8, 8, 8, 8]
+  section 2 by worker-2        mean 6.8, min 6, max 7, n 10  [6, 6, 7, 7, 7, 7, 7, 7, 7, 7]
+  section 3 by fallback-worker mean 8.0, min 8, max 8, n 7  [8, 8, 8, 8, 8, 8, 8]
+  section 3 by worker-3        mean 6.0, min 6, max 6, n 3  [6, 6, 6]
+  cost per run: mean $0.149 (total $1.49); time per run: mean 46s
+
+recover: 10 runs (0 excluded: real errors)
+  decisions: {'approve_degraded': 4, 'approve': 6}; judge rounds: {2: 10}
+  section 1 by worker-1        mean 7.8, min 6, max 8, n 10  [6, 8, 8, 8, 8, 8, 8, 8, 8, 8]
+  section 2 by fallback-worker mean 7.1, min 7, max 8, n 10  [7, 7, 7, 7, 7, 7, 7, 7, 7, 8]
+  section 3 by fallback-worker mean 6.4, min 5, max 8, n 8  [5, 5, 5, 6, 7, 7, 8, 8]  + 1 failed (no text)
+  section 3 by worker-3        mean 6.0, min 6, max 6, n 1  [6]
+  cost per run: mean $0.153 (total $1.53); time per run: mean 60s
+
+total spent on runs: $3.03 (planner call not included)
+```
+
+What it shows:
+
+- **The fallback did not write the failed section worse.** Section 2 scored 7.1 (7-8) from the
+  fallback against 6.8 (6-7) from worker-2. The fallback gets the passed sections as context,
+  and that seems to make up for being second. The judge is steady enough to read a 1-point
+  difference: section 1, the same worker-1 in both scenarios, got 8 in 19 of 20 runs.
+- **The loss shows up in the next section over.** worker-3's section falls below the bar in
+  most runs, in both scenarios, so the fallback rewrites it. In `happy` it gets that job alone,
+  with two passed sections as context, and scored 8 every time (7 of 7). In `recover` it
+  rewrites sections 2 and 3 in the same round, each with only section 1 as context: section 3
+  scored 5-8 and stayed below the bar in 3 runs. Those 3, plus one real failure, are the 4
+  `approve_degraded` in `recover` against none in `happy`. Less context and two jobs at once
+  come together here, so this run can't tell which one matters.
+- **The money cost is about the same.** $0.149 against $0.153 per run: both scenarios pay a
+  second judge round (in `happy`, for worker-3's section), and the injected failure never
+  reaches the API. `recover` takes 14 s longer per run.
+- **One failure was real.** The network on this machine was unstable during the run: in
+  `recover` #8 the fallback worker's calls to rewrite section 3 failed 4 times in a row. It
+  is counted apart ("1 failed"), not as a 0 score, and the run is kept because its section 2,
+  the one compared, was written and scored.
+
+The limits: one task, one plan, one model, ten runs each, and the scores come from an LLM judge
+(the same model), in whole points. It says how this pipeline behaves on this task, not how
+good the text is. The script gives the planner and the judge 30 s to open a connection (the
+SDK's default is 5 s) because of that network; it changes nothing else.
+
 ## What to take away
 
 1. **Parallel branches share a fate by default.** LangGraph supersteps are transactional: if one
@@ -648,6 +706,10 @@ failed (7):
     for a backend that is down. A circuit breaker opens after a few failed runs in a row, sends
     work straight to the fallback, and lets a single probe check the backend after a cooldown
     (scenario 14).
+11. **Measure the fallback before you trust it, or fear it.** Over 10 + 10 runs on Claude the
+    fallback wrote the failed section as well as the original worker (7.1 against 6.8). The
+    cost showed up elsewhere: rewriting two sections in one round, with less context, left one
+    below the bar in 3 of 10 runs. One run per scenario would have shown neither.
 
 ## Layout
 
@@ -668,6 +730,7 @@ src/pipeline/
 tests/test_scenarios.py
 langgraph.json  registers the Studio graphs
 scripts/make_gif.py  redraws docs/demo.gif from a real run (needs Pillow: pip install -e .[gif])
+scripts/eval_fallback.py  repeats happy and recover on one fixed plan; results in docs/eval/fallback.jsonl
 ```
 
 ## Notes
