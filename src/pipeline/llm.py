@@ -186,8 +186,19 @@ class ClaudeLLM:
     def plan(self, task: str) -> Plan:
         plan = self._parse(
             Plan,
-            system="You are a planner. Split the task into exactly three independent subtasks "
-                   "that three specialists can work on in parallel without talking to each other.",
+            # The workers can't see each other, but the judge checks that their results fit
+            # together. Left to itself, the planner kept subtasks apart by telling a worker to
+            # stay generic ("refer to the selected platform"), and the judge then rejected that
+            # section for placeholders. Shared decisions have to be made here, once, for everyone.
+            system="You are a planner. Split the task into exactly three subtasks that three "
+                   "specialists will work on in parallel, without seeing each other's work. A "
+                   "reviewer will then check that the three results fit together: the same use "
+                   "cases, tools, names and numbers, and no placeholders. So when a subtask depends "
+                   "on a choice another subtask makes (such as which use case to pilot, which "
+                   "platform, the budget or the success metrics), make that choice yourself in the "
+                   "plan and write it into the instructions of every subtask that needs it. Never "
+                   "tell a specialist to stay generic, to use placeholders, or to avoid naming "
+                   "something another subtask decides.",
             prompt=f"Task: {task}",
             effort="low",
         )

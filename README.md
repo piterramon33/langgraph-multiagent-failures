@@ -659,6 +659,39 @@ The limits: one task, one plan, one model, ten runs each, and the scores come fr
 good the text is. The script gives the planner and the judge 30 s to open a connection (the
 SDK's default is 5 s) because of that network; it changes nothing else.
 
+### Real output: why worker-3 kept failing review, and the fix
+
+In the runs above the judge sent worker-3's section back most of the time, with nothing broken.
+Four more `happy` runs on the same plan, this time saving the judge's notes, showed why: in all
+three rejections the first complaint was that the section said "the pilot use case" and "the
+selected platform" instead of naming them. worker-3 was following orders. The planner had been
+asked for *independent* subtasks, so it told worker-3 "do not choose specific technologies or
+specific use cases; refer to them generically", and the judge rejects placeholders and sections
+that ignore the others' choices. Of 4 new plans from that planner prompt, 3 told a section to
+stay generic about something another section decides.
+
+The fix is in the planner's prompt, not the judge's: when a subtask depends on a choice another
+one makes, the planner makes that choice and writes it into every subtask that needs it.
+
+| `happy` on Claude | before (14 runs, one plan) | after (4 runs, a new plan each) |
+|---|---|---|
+| worker-3's section passes the first review | 4 of 14 | 4 of 4 |
+| runs that end in one judge round | 4 of 14 | 3 of 4 |
+| cost per run | $0.150, without the planner call | $0.173, with it |
+
+- **It did not make runs cheaper.** Fewer second rounds should save money, but the runs after
+  the fix cost no less. Part of the gap is the planner call, which only the second column pays.
+- **The one rejection left is a different kind.** In run 1 worker-2 used an escalation threshold
+  and a pilot cost that didn't match section 1: a shared number the planner had not fixed.
+- **It is a small sample.** The 14 runs before share one plan, so they describe that plan more
+  than the pipeline, and 4 runs after is few.
+- **A first attempt at the 4 runs is not counted.** The network failed and only 1 of the 12
+  original sections reached the judge. It is kept in `docs/eval/planner_after_network_failures.jsonl`.
+
+This also suggests why section 3 did worse in `recover`: the fallback rewrote it without
+section 2, so it couldn't name the platform. That is a guess; the judge's notes weren't saved
+in those runs. Every other Claude output in this README predates the new planner prompt.
+
 ## What to take away
 
 1. **Parallel branches share a fate by default.** LangGraph supersteps are transactional: if one
@@ -710,6 +743,9 @@ SDK's default is 5 s) because of that network; it changes nothing else.
     fallback wrote the failed section as well as the original worker (7.1 against 6.8). The
     cost showed up elsewhere: rewriting two sections in one round, with less context, left one
     below the bar in 3 of 10 runs. One run per scenario would have shown neither.
+12. **Make shared decisions in the plan.** Parallel workers can't see each other, so a choice
+    that two of them need has to be made before they start. Telling them to stay generic only
+    moves the conflict to the judge.
 
 ## Layout
 
@@ -730,7 +766,7 @@ src/pipeline/
 tests/test_scenarios.py
 langgraph.json  registers the Studio graphs
 scripts/make_gif.py  redraws docs/demo.gif from a real run (needs Pillow: pip install -e .[gif])
-scripts/eval_fallback.py  repeats happy and recover on one fixed plan; results in docs/eval/fallback.jsonl
+scripts/eval_fallback.py  repeats happy and recover on one fixed plan; results in docs/eval/
 ```
 
 ## Notes
