@@ -376,8 +376,8 @@ def test_usage_is_still_attributed_when_calls_run_under_a_deadline():
 
 
 class SilentServer:
-    """A local HTTP server that reads each request and never answers. It records how long each
-    connection stayed open, so a test can see when the client hung up."""
+    """A local HTTP server that reads each request and never answers. It records when each
+    connection closed, so a test can see when the client hung up."""
 
     def __init__(self):
         import socket
@@ -388,7 +388,10 @@ class SilentServer:
         self.sock.listen()
         self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}"
         self.requests = 0
-        self.closed_after: list[float] = []  # seconds each connection stayed open
+        # time.perf_counter() when each connection closed. An absolute time, so a test measures
+        # from its own clock: on a busy machine this server's threads start late, and a clock
+        # started here would miss part of the wait.
+        self.closed_at: list[float] = []
         threading.Thread(target=self._serve, daemon=True).start()
 
     def _serve(self):
@@ -406,7 +409,6 @@ class SilentServer:
         import socket
         import time
 
-        t0 = time.perf_counter()
         conn.settimeout(30)
         try:
             while conn.recv(65536):  # the request, then b"" once the client closes
@@ -417,15 +419,15 @@ class SilentServer:
             pass  # a reset is a hang-up too
         finally:
             conn.close()
-        self.closed_after.append(time.perf_counter() - t0)
+        self.closed_at.append(time.perf_counter())
 
     def wait_closed(self, n, limit=5.0):
         import time
 
         end = time.perf_counter() + limit
-        while len(self.closed_after) < n and time.perf_counter() < end:
+        while len(self.closed_at) < n and time.perf_counter() < end:
             time.sleep(0.02)
-        return self.closed_after
+        return self.closed_at
 
 
 @pytest.fixture
@@ -455,7 +457,7 @@ def test_a_claude_request_is_closed_when_its_deadline_passes(silent_claude):
     assert time.perf_counter() - t0 < 3
     # The server saw the client hang up at about the deadline: the request is cut, not left open.
     closed = server.wait_closed(1)
-    assert len(closed) == 1 and 0.4 <= closed[0] < 3
+    assert len(closed) == 1 and 0.4 <= closed[0] - t0 < 3
 
 
 def test_a_worker_past_its_deadline_closes_each_request_and_leaves_no_thread(silent_claude):
