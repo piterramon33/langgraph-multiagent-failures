@@ -1,4 +1,5 @@
-"""Wiring: planner -> 3 parallel workers -> judge -> (fallback worker -> judge)* -> END,
+"""Wiring: planner -> 3 parallel workers -> judge -> (fallback worker, one section at a time
+-> judge)* -> END,
 with an optional pause for a person (human_review) before ending on less than the full answer."""
 
 from __future__ import annotations
@@ -32,7 +33,8 @@ def sqlite_checkpointer(path: str):
 def build_graph(deps: Deps, checkpointer=None, persistent: bool = True):
     """``persistent=False`` compiles without a checkpointer, for servers that bring their own
     (``langgraph dev`` / Agent Server). The CLI keeps one so a crashed run can be resumed."""
-    planner, fan_out, run_worker, judge, route_after_judge, human_review, route_after_human = make_nodes(deps)
+    (planner, fan_out, run_worker, judge, route_after_judge, human_review, route_after_human,
+     route_after_fallback) = make_nodes(deps)
     res = deps.resilience
 
     retry = None
@@ -58,7 +60,8 @@ def build_graph(deps: Deps, checkpointer=None, persistent: bool = True):
     g.add_node("human_review", human_review)  # only reached when Resilience.human_review is on
     g.add_conditional_edges("judge", route_after_judge, ["fallback_worker", "human_review", END])
     g.add_conditional_edges("human_review", route_after_human, ["fallback_worker", END])
-    g.add_edge("fallback_worker", "judge")
+    # Redos run one after another, so each sees the ones before it; the judge runs after the last.
+    g.add_conditional_edges("fallback_worker", route_after_fallback, ["fallback_worker", "judge"])
 
     if not persistent:
         return g.compile()

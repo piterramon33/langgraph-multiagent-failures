@@ -209,15 +209,18 @@ def test_generic_output_is_caught_and_redone_with_the_passed_sections_as_context
     assert "reuses the choices already made in: Landscape research, Risk analysis" in plan["output"]
 
 
-def test_redo_context_holds_only_sections_that_passed():
+def test_redos_run_one_at_a_time_and_each_sees_the_ones_before_it():
     spy = SpyLLM()
     out = run_adhoc(spy, {"worker-2": Fault("permanent"), "worker-3": Fault("bad_output")})
-    redo = {sid: ctx for sid, fb, ctx in spy.calls if fb is not None}
-    assert set(redo) == {"risks", "plan"}
-    # Only 'landscape' passed. Neither redo sees the other, or the failed/junk text.
-    for ctx in redo.values():
-        assert [c["title"] for c in ctx] == ["Landscape research"]
-    assert out.decision == "approve"
+    redo = [(sid, ctx) for sid, fb, ctx in spy.calls if fb is not None]
+    # In plan order. The first redo sees only what passed (not the failed or junk text);
+    # the second also sees the first one's new text.
+    assert [sid for sid, _ in redo] == ["risks", "plan"]
+    assert [c["title"] for c in redo[0][1]] == ["Landscape research"]
+    assert [c["title"] for c in redo[1][1]] == ["Landscape research", "Risk analysis"]
+    risks = next(r for r in out.state["results"] if r["subtask_id"] == "risks")
+    assert redo[1][1][1]["output"] == risks["output"] and risks["worker"] == "fallback-worker"
+    assert out.decision == "approve" and out.calls["judge"] == 2
 
 
 @pytest.mark.parametrize("text,flagged", [

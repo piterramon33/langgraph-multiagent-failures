@@ -329,26 +329,38 @@ def make_nodes(d: Deps):
             update["final_report"] = build_report(state, results, verdict)
         return update
 
-    def redo_sends(state: PipelineState) -> list[Send]:
-        v = state["verdict"]
-        by_id = {s.id: s for s in state["subtasks"]}
+    def next_redo(state: PipelineState) -> Optional[Send]:
+        """The next section to redo this round, or None once every one has a new result.
+
+        The parallel workers couldn't see each other. The redo can: it gets every section that
+        passed, so it builds on their choices instead of guessing again. Redos run one at a
+        time, in plan order, and each also gets the sections already redone this round: run
+        side by side, two redos couldn't see each other and made clashing choices."""
+        v, rnd = state["verdict"], state["round"]
         results = {r["subtask_id"]: r for r in state.get("results", [])}
-        # The parallel workers couldn't see each other. The redo can: hand it every section
-        # that passed, so it builds on their choices instead of guessing again.
-        passed = [Section(title=s.title, output=results[s.id]["output"])
-                  for s in state["subtasks"]
-                  if s.id not in v["redo"] and results.get(s.id, {}).get("status") == "ok"]
-        return [
-            Send("fallback_worker", WorkerInput(task=state["task"], subtask=by_id[sid],
-                                                worker="fallback-worker", round=state["round"],
-                                                feedback=v["notes"].get(sid), context=passed))
-            for sid in v["redo"]
-        ]
+
+        def redone(sid: str) -> bool:  # has a result from this round (ok or failed)
+            return results.get(sid, {}).get("round") == rnd
+
+        todo = [s for s in state["subtasks"] if s.id in v["redo"] and not redone(s.id)]
+        if not todo:
+            return None
+        context = [Section(title=s.title, output=results[s.id]["output"])
+                   for s in state["subtasks"]
+                   if results.get(s.id, {}).get("status") == "ok"
+                   and (s.id not in v["redo"] or redone(s.id))]
+        st = todo[0]
+        return Send("fallback_worker", WorkerInput(task=state["task"], subtask=st,
+                                                   worker="fallback-worker", round=rnd,
+                                                   feedback=v["notes"].get(st.id), context=context))
+
+    def route_after_fallback(state: PipelineState):
+        return next_redo(state) or "judge"
 
     def route_after_judge(state: PipelineState):
         v = state["verdict"]
         if v["decision"] == "revise":
-            return redo_sends(state)
+            return next_redo(state)
         if res.human_review and v["decision"] in ("approve_degraded", "reject"):
             return "human_review"  # shipping less than the full answer: a person decides
         return END
@@ -399,9 +411,10 @@ def make_nodes(d: Deps):
         return {"verdict": verdict, "final_report": build_report(state, results, verdict)}
 
     def route_after_human(state: PipelineState):
-        return redo_sends(state) if state["verdict"]["decision"] == "revise" else END
+        return next_redo(state) if state["verdict"]["decision"] == "revise" else END
 
-    return planner, fan_out, run_worker, judge, route_after_judge, human_review, route_after_human
+    return (planner, fan_out, run_worker, judge, route_after_judge, human_review, route_after_human,
+            route_after_fallback)
 
 
 def build_report(state: PipelineState, results: dict, v: Verdict) -> str:

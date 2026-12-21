@@ -212,8 +212,8 @@ class ClaudeLLM:
         if context:
             sections = "\n\n".join(f'<section title="{c["title"]}">\n{c["output"]}\n</section>'
                                     for c in context)
-            prompt += ("\n\nOther specialists already wrote these sections of the same answer, and "
-                       "they passed review. Yours must fit with them: reuse the use cases, tools, names "
+            prompt += ("\n\nOther specialists already wrote these sections of the same answer. "
+                       "Yours must fit with them: reuse the use cases, tools, names "
                        "and numbers they chose, don't contradict or repeat them, and don't leave "
                        f"placeholders.\n\n{sections}")
         if feedback:

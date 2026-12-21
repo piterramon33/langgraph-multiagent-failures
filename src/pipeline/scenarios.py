@@ -130,7 +130,8 @@ SCENARIOS: dict[str, Scenario] = {s.key: s for s in [
               "ignores what workers 1 and 2 chose. Nothing raises. Claude did this unprompted.",
         lesson="Parallel workers can't see each other, so the judge reviews the sections against "
                "each other, and the fallback worker gets the sections that passed as context: "
-               "its redo builds on them instead of guessing again.",
+               "its redo builds on them instead of guessing again. Several redos run one at a "
+               "time, so each also sees the ones before it.",
         faults={"worker-3": Fault("generic_output")},
     ),
     Scenario(

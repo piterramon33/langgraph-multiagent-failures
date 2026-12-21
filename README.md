@@ -688,9 +688,36 @@ one makes, the planner makes that choice and writes it into every subtask that n
 - **A first attempt at the 4 runs is not counted.** The network failed and only 1 of the 12
   original sections reached the judge. It is kept in `docs/eval/planner_after_network_failures.jsonl`.
 
-This also suggests why section 3 did worse in `recover`: the fallback rewrote it without
-section 2, so it couldn't name the platform. That is a guess; the judge's notes weren't saved
-in those runs. Every other Claude output in this README predates the new planner prompt.
+This also suggested why section 3 did worse in `recover`: the fallback rewrote it without
+section 2, so it couldn't name the platform. v1.1 below follows that lead. Every other Claude
+output in this README predates the new planner prompt.
+
+### v1.1: redos run one at a time
+
+When the judge sends two sections back in the same round, the fallback worker used to rewrite
+them side by side. Each redo got the sections that had passed, but not the other redo, so two
+rewrites could make choices that clash. In `recover` that was the common case before the
+planner fix (9 of 10 runs, above), and section 3 stayed below the bar in 3 of them.
+
+Now the redos run one after another, in plan order, and each one also gets the sections already
+redone in that round. The judge runs once, after the last one. A test checks it on the stub:
+with worker-2 down and worker-3 writing junk, the redo of section 3 gets section 2's new text.
+
+**This fix is not measured on Claude.** Four `recover` runs with the new planner prompt
+(`docs/eval/recover_before.jsonl`, $0.184 per run) showed the case has become rare:
+
+- In runs 1-3 worker-3 passed the first review, so the fallback rewrote section 2 alone.
+- Only run 4 rewrote two sections, and not because of the judge: worker-3's call timed out
+  on a bad network. The fallback's redo of section 3 failed too (the script didn't save why),
+  so the run shipped without it.
+
+To measure the fix you would have to force two failures at once, which `recover` no longer
+does by itself. It matters in the cases that do: two workers down, or a bad network.
+
+**An open question.** In run 1 the judge passed section 3 in round 1 and scored it 5 in round
+2, for an arithmetic error in its payback figures. The section had not changed, and there was no
+round left to fix it, so the run ended `approve_degraded`. One case is not a pattern, but it
+suggests the judge's second look, not the fallback, is now where `recover` loses quality.
 
 ## What to take away
 
@@ -725,6 +752,7 @@ in those runs. Every other Claude output in this README predates the new planner
 7. **Parallel agents need a consistency check.** Workers that run in parallel can't see each
    other, so each section can be fine on its own and still not fit the others. Review the
    sections against each other, and give any redo the sections that passed (scenario 11).
+   When several sections need a redo, run them one at a time so each sees the ones before it.
 8. **Give every call a deadline.** A hung agent is the quiet killer: it raises nothing, so
    retries and error handling never fire, and the judge can't start until every parallel branch
    is done. A per-call deadline (`Resilience.worker_timeout`) turns the hang into a timeout that
