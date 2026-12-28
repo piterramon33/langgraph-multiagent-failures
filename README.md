@@ -719,6 +719,35 @@ does by itself. It matters in the cases that do: two workers down, or a bad netw
 round left to fix it, so the run ended `approve_degraded`. One case is not a pattern, but it
 suggests the judge's second look, not the fallback, is now where `recover` loses quality.
 
+### Does the judge change its mind about the same text?
+
+There are two ways to explain that drop: the judge's own noise, or section 2, which the judge
+sees only in round 2. [`scripts/eval_judge.py`](scripts/eval_judge.py) separates them. It writes
+three sets of texts once, one per plan, then has Claude score the same texts without section 2
+(as in round 1) and with it (as in round 2), twice each (`docs/eval/judge.jsonl`, $0.90):
+
+| texts | section | without section 2 | with section 2 |
+|---|---|---|---|
+| set 1 | 1 | 8, 8 | 8, 8 |
+| set 1 | 3 | 7, 7 | 7, 7 |
+| set 2 | 1 | 7, 7 | 7, 7 |
+| set 2 | 3 | 6, 6 | **5**, 6 |
+| set 3 | 1 | 7, 8 | 8, 9 |
+| set 3 | 3 | 7, 7 | 8, 8 |
+
+- **The noise is small, but the bar is sharp.** The same input never moved by more than one
+  point. That only matters next to the pass mark: the one section that sat at 6 dropped to 5
+  once. All four reviews of it named the same main faults (an unfilled `[number]` and a go/no-go
+  date that contradicts section 1); what changed was whether they were worth a 5 or a 6.
+- **Seeing section 2 did not lower scores in general.** The averages moved by 0, 0, 0, -0.5, +1
+  and +1.
+- **Limits:** two reviews per case, three sets of texts, one task and one model. It shows that a
+  borderline section can flip, not how often. It also can't say which cause was behind run 1: that
+  run didn't save the round 1 score.
+
+The pipeline is unchanged. Making a pass permanent would hide the flip, but the faults were real
+every time, so it would also hide those. A 6 is better read as "check this" than as "approved".
+
 ## What to take away
 
 1. **Parallel branches share a fate by default.** LangGraph supersteps are transactional: if one
@@ -795,6 +824,7 @@ tests/test_scenarios.py
 langgraph.json  registers the Studio graphs
 scripts/make_gif.py  redraws docs/demo.gif from a real run (needs Pillow: pip install -e .[gif])
 scripts/eval_fallback.py  repeats happy and recover on one fixed plan; results in docs/eval/
+scripts/eval_judge.py     has the judge score the same texts repeatedly; results in docs/eval/
 ```
 
 ## Notes
