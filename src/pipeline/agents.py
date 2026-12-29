@@ -22,7 +22,7 @@ from langgraph.types import Send, interrupt
 
 from .breaker import CircuitBreaker
 from .faults import AgentTimeoutError, FaultInjector, TransientAgentError
-from .llm import LLM, rule_based_review, template_plan
+from .llm import FLAWED_OUTPUT, LLM, rule_based_review, template_plan
 from .state import PipelineState, Section, SubTask, Verdict, WorkerInput, WorkerResult
 from .trace import Tracer
 from .usage import UsageMeter
@@ -215,6 +215,8 @@ def make_nodes(d: Deps):
                 output = BAD_OUTPUT
             elif fault == "generic_output":
                 output = GENERIC_OUTPUT
+            elif fault == "flawed_output":
+                output = FLAWED_OUTPUT
             elif timeout is None:
                 output = call()
             else:
@@ -305,6 +307,13 @@ def make_nodes(d: Deps):
         # Reporting the second as "missing" would throw away text that exists.
         missing = failed if final else []
         below_bar = low if final else []
+        # A pass is a score, not a clean bill: the judge often lists real errors in a section it
+        # approves. Nothing will fix them after this point, so at least the reader must see them.
+        flagged = [] if decision == "revise" else [
+            r["subtask_id"] for r in ok
+            if r["subtask_id"] not in low and notes.get(r["subtask_id"], "").strip()]
+        for sid in flagged:
+            trace("judge", f"'{sid}' passed with {scores[sid]}/10, with notes that nothing will act on: {notes[sid]}")
         gaps = "; ".join(filter(None, [
             f"{missing} could not be produced" if missing else "",
             f"{below_bar} scored below the bar and are flagged in the report" if below_bar else "",
@@ -317,11 +326,13 @@ def make_nodes(d: Deps):
             "approve_degraded": f"Accepted with gaps: {gaps}.",
             "reject": f"Only {usable}/{len(subtasks)} usable results; below the minimum of {res.min_usable}.",
         }[decision]
+        if flagged:
+            summary += f" The judge left notes on sections that passed: {flagged}. Read them in the report."
         trace("judge", f"verdict: {decision.upper()} - {summary}")
 
         verdict = Verdict(decision=decision, reviewed_by=reviewed_by, decided_by="judge", round=rnd, scores=scores,
-                          missing=missing, below_bar=below_bar, redo=redo if decision == "revise" else [], notes=notes,
-                          summary=summary)
+                          missing=missing, below_bar=below_bar, flagged=flagged,
+                          redo=redo if decision == "revise" else [], notes=notes, summary=summary)
         update: dict = {"verdict": verdict}
         if decision == "revise":
             update["round"] = rnd + 1
@@ -397,7 +408,7 @@ def make_nodes(d: Deps):
             rnd = state["round"] + 1
             trace("human", f"RETRY -> sending {gaps} to the fallback worker (round {rnd})")
             return {"round": rnd, "verdict": Verdict(**{**v, "decision": "revise", "decided_by": "human",
-                                                       "redo": gaps, "missing": [], "below_bar": [],
+                                                       "redo": gaps, "missing": [], "below_bar": [], "flagged": [],
                                                        "summary": f"A person asked to retry {gaps}."})}
         if action == "accept":
             verdict = Verdict(**{**v, "decision": "approve_degraded", "decided_by": "human",
@@ -433,5 +444,8 @@ def build_report(state: PipelineState, results: dict, v: Verdict) -> str:
             lines += [f"## {s.title}  (by {r['worker']}, score {v['scores'].get(s.id)}/10)",
                       f"_[BELOW THE BAR - read with care: {issue or 'no details'}]_", r["output"], ""]
         else:
-            lines += [f"## {s.title}  (by {r['worker']}, score {v['scores'].get(s.id)}/10)", r["output"], ""]
+            lines += [f"## {s.title}  (by {r['worker']}, score {v['scores'].get(s.id)}/10)"]
+            if s.id in v.get("flagged", []):  # .get: runs saved by an older version lack the key
+                lines += [f"> PASSED WITH NOTES, not fixed: {' '.join(v['notes'][s.id].split())}", ""]
+            lines += [r["output"], ""]
     return "\n".join(lines)

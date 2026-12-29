@@ -82,6 +82,20 @@ def rule_based_review(results: list[WorkerResult], good_score: int = 6) -> Judge
 # Offline stub
 # ---------------------------------------------------------------------------
 
+# Output for the "flawed_output" fault: specific and useful, with one wrong figure. The error and
+# the note are modelled on a real case: Claude's judge scored such a section 7/10 in every review
+# (docs/eval/judge.jsonl, set 1, section 3), so it passed. 60,000 / 7,875 = 7.6 months, but the
+# saving net of the running cost is 5,375 a month: 11.2 months.
+FLAWED_OUTPUT = (
+    "Action plan: build the invoice-matching agent in days 1-30, pilot it with 7 people in days "
+    "31-60, and roll it out to 20 people by day 90. It costs EUR 60,000 to build and about EUR 2,500 "
+    "a month to run. It saves EUR 7,875 a month in handling time, so it pays back in 7.6 months."
+)
+FLAWED_NOTE = (
+    "The payback ignores the EUR 2,500 a month running cost that the section itself lists. On a net "
+    "saving of EUR 5,375 a month, payback is about 11 months, not 7.6."
+)
+
 
 class StubLLM:
     """Deterministic stand-in for a model. ``latency`` makes parallelism visible."""
@@ -112,7 +126,13 @@ class StubLLM:
 
     def judge(self, task: str, subtasks: list[SubTask], results: list[WorkerResult]) -> JudgeReport:
         time.sleep(self.latency / 4)
-        return rule_based_review(results, good_score=8)
+        report = rule_based_review(results, good_score=8)
+        # Scripted, because a stub can't check arithmetic. It lives here and not in
+        # rule_based_review: with the LLM judge down, nobody notices this kind of error.
+        for r, s in zip(results, report.scores):
+            if r["output"] == FLAWED_OUTPUT:
+                s.score, s.issues = 7, FLAWED_NOTE
+        return report
 
 
 # ---------------------------------------------------------------------------

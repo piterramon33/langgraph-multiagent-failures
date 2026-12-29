@@ -32,9 +32,10 @@ class AgentTimeoutError(TransientAgentError):
 
 
 # bad_output: an obvious non-answer. generic_output: fluent text full of template
-# placeholders that ignores what the other workers chose. Neither one raises.
+# placeholders that ignores what the other workers chose. flawed_output: a good section with one
+# wrong figure, so the judge passes it and notes the error. None of the three raises.
 # hang: the call blocks (for hang_seconds, or until abandoned) and then answers normally.
-FaultKind = Literal["transient", "permanent", "bad_output", "generic_output", "hang"]
+FaultKind = Literal["transient", "permanent", "bad_output", "generic_output", "flawed_output", "hang"]
 
 
 @dataclass

@@ -1,4 +1,4 @@
-"""Fourteen failure scenarios, each a different answer to "what happens when one agent fails?"."""
+"""Fifteen failure scenarios, each a different answer to "what happens when one agent fails?"."""
 
 from __future__ import annotations
 
@@ -175,6 +175,17 @@ SCENARIOS: dict[str, Scenario] = {s.key: s for s in [
         resilience=Resilience(breaker=True),
         runs=5,
         heal_before_run=5,
+    ),
+    Scenario(
+        key="flawed",
+        title="Approved with a wrong figure -> the judge's note reaches the reader",
+        story="worker-3 writes a good section with one mistake: a payback of 7.6 months that ignores "
+              "the running cost listed in the same paragraph (about 11 months). Nothing raises, and "
+              "the judge spots it but still scores the section 7/10, above the bar.",
+        lesson="A quality gate turns a review into pass or fail, and a pass used to drop what the "
+               "judge had found: the report just said 'approved'. Now the notes on approved sections "
+               "are printed above their text, and the verdict line points to them.",
+        faults={"worker-3": Fault("flawed_output")},
     ),
 ]}
 

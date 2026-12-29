@@ -236,6 +236,51 @@ def test_rule_check_flags_template_placeholders_only(text, flagged):
     assert (score.score < 6) is flagged
 
 
+# -- errors the judge finds in sections it approves ----------------------------
+
+
+def test_a_note_on_an_approved_section_reaches_the_reader(llm):
+    out = run("flawed", llm)
+    v = out.state["verdict"]
+    assert out.decision == "approve" and out.calls == ONE_EACH  # a pass: nothing is redone
+    assert v["scores"]["plan"] == 7 and v["flagged"] == ["plan"]
+    assert "left notes on sections that passed: ['plan']" in v["summary"]
+    report = out.state["final_report"]
+    note, text = report.index("about 11 months, not 7.6"), report.index("pays back in 7.6 months")
+    assert note < text  # the reader meets the correction before the wrong figure
+    assert report.count("PASSED WITH NOTES") == 1
+
+
+def test_a_clean_approval_mentions_no_notes(llm):
+    out = run("happy", llm)
+    assert out.state["verdict"]["flagged"] == []
+    assert out.state["verdict"]["summary"] == "All subtasks passed review."
+    assert "NOTES" not in out.state["final_report"]
+
+
+def test_notes_on_approved_sections_survive_a_degraded_verdict(llm):
+    out = run_adhoc(llm, {"worker-2": Fault("permanent"), "fallback-worker": Fault("permanent"),
+                          "worker-3": Fault("flawed_output")})
+    v = out.state["verdict"]
+    assert v["decision"] == "approve_degraded"
+    assert v["missing"] == ["risks"] and v["flagged"] == ["plan"]
+    assert "MISSING" in out.state["final_report"] and "PASSED WITH NOTES" in out.state["final_report"]
+
+
+def test_with_the_judge_down_nobody_notices_the_wrong_figure(llm):
+    out = run_adhoc(llm, {"judge": Fault("permanent"), "worker-3": Fault("flawed_output")})
+    v = out.state["verdict"]
+    assert v["decision"] == "approve_unreviewed" and v["flagged"] == []
+    assert "7.6 months" in out.state["final_report"]
+
+
+def test_report_panel_prints_bracketed_text_literally(monkeypatch, capsys):
+    from pipeline import __main__ as cli
+    monkeypatch.setattr("pipeline.llm.FLAWED_NOTE", "The text leaves [number] unfilled.")
+    cli.main(["--scenario", "flawed", "--llm", "stub", "--latency", "0.05", "--report"])
+    assert capsys.readouterr().out.count("[number]") >= 2  # the trace and the report
+
+
 # -- token usage and cost ------------------------------------------------------
 
 

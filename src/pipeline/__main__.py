@@ -7,6 +7,7 @@ from dataclasses import replace
 import sys
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -40,6 +41,12 @@ def fmt_usage(usage: dict[str, AgentUsage]) -> str:
     return "; ".join(parts) + f"   [bold]total:[/bold] {k(t.tokens)} tokens, {fmt_cost(t)}"
 
 
+def fmt_verdict(v: dict) -> str:
+    """The decision, plus how many approved sections carry notes from the judge."""
+    n = len(v.get("flagged", []))
+    return v["decision"].upper() + (f" (notes on {n} section{'s' if n > 1 else ''})" if n else "")
+
+
 def show(console: Console, out: Outcome, show_report: bool) -> None:
     sc = out.scenario
     calls = fmt_calls(out.calls)
@@ -56,11 +63,11 @@ def show(console: Console, out: Outcome, show_report: bool) -> None:
         color = {"approve": "green", "approve_unreviewed": "yellow", "approve_degraded": "yellow",
                  "reject": "red"}.get(v["decision"], "white")
         label = "judge's verdict so far (paused, a person decides)" if out.paused else "final verdict"
-        console.print(f"[bold]{label}:[/bold] [{color}]{v['decision'].upper()}[/{color}] "
+        console.print(f"[bold]{label}:[/bold] [{color}]{fmt_verdict(v)}[/{color}] "
                       f"after {v['round']} judge round(s); scores={v['scores']}")
     console.print(f"[bold]lesson:[/bold] {sc.lesson}")
     if show_report and out.state and out.state.get("final_report"):
-        console.print(Panel(out.state["final_report"], title="final report", expand=False))
+        console.print(Panel(escape(out.state["final_report"]), title="final report", expand=False))
 
 
 def hint(console: Console, out: Outcome, db: str | None) -> None:
@@ -137,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
         for o in outcomes:
             stopped = ("yes -> saved" if o.stopped else "yes -> resumed") if o.crashed else (
                 f"paused -> {', '.join(o.answers)}" if o.answers else ("paused, saved" if o.paused else "no"))
-            row = [o.scenario.key, stopped, o.decision or "-",
+            row = [o.scenario.key, stopped, fmt_verdict(o.state["verdict"]).lower() if o.decision else "-",
                    fmt_calls(o.calls), f"{o.elapsed:.2f}s"]
             if paid:
                 u = total(o.usage)

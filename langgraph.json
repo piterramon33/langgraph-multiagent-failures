@@ -16,6 +16,7 @@
     "inconsistent": "./src/pipeline/studio.py:inconsistent",
     "hung": "./src/pipeline/studio.py:hung",
     "human": "./src/pipeline/studio.py:human",
-    "breaker": "./src/pipeline/studio.py:breaker"
+    "breaker": "./src/pipeline/studio.py:breaker",
+    "flawed": "./src/pipeline/studio.py:flawed"
   }
 }

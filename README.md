@@ -1,7 +1,7 @@
 # LangGraph multi-agent pipeline: what happens when one agent fails?
 
 A **planner** splits a task into three subtasks, **three workers** run them **in parallel**, and a
-**judge** reviews the output. The point of the repo is not the happy path. It runs fourteen
+**judge** reviews the output. The point of the repo is not the happy path. It runs fifteen
 scenarios that break one agent in different ways (a worker, the planner or the judge) and
 shows, with timestamps and call counts, what LangGraph does in each case and which defense
 fixes it.
@@ -66,7 +66,7 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
 pip install -e ".[dev]"
 
-python -m pipeline                          # all 14 scenarios, offline stub LLM
+python -m pipeline                          # all 15 scenarios, offline stub LLM
 python -m pipeline --scenario judge_down    # just one
 python -m pipeline --scenario degraded --report   # also print the final report
 python -m pipeline --scenario human --human accept  # answer the pause yourself
@@ -89,7 +89,7 @@ the fault injector, so the scenarios behave the same with either backend.
 
 ### Watch it in LangGraph Studio
 
-`langgraph.json` registers each of the fourteen scenarios as its own graph, so you can watch the
+`langgraph.json` registers each of the fifteen scenarios as its own graph, so you can watch the
 planner fan out to three workers, see a worker fail, and follow the recovery round step by step:
 
 ```bash
@@ -120,9 +120,9 @@ and resuming it with `retry` gives `approve`, with `accept` gives `approve_degra
 `breaker` was added later and only checked by the tests, not in a live `langgraph dev`. Its
 breaker lives as long as the server, on the real clock: start it a few times to see it open,
 and wait out the 30 s cooldown for the probe (its backend never recovers there, so the probe
-fails and the breaker opens again).
+fails and the breaker opens again). `flawed` was also added later and only checked by the tests.
 
-## The fourteen scenarios
+## The fifteen scenarios
 
 | # | Scenario | What breaks | What LangGraph does | Defense shown | Final verdict |
 |---|----------|-------------|---------------------|---------------|---------------|
@@ -139,7 +139,8 @@ fails and the breaker opens again).
 | 11 | `inconsistent` | worker-3 writes a fluent plan full of placeholders (`[Tool X]`) that ignores the other sections | nothing - the graph thinks it worked | judge scores sections *against each other*; the fallback worker gets the sections that passed as context | approve |
 | 12 | `hung` | worker-3's call never returns: no error, no answer | nothing raises, so the judge (which runs only after every branch) would wait forever | a 2 s deadline per worker call turns the hang into a timeout: retried, then the fallback worker covers it | approve |
 | 13 | `human` | 2 of 3 workers and the fallback's first try fail, so the judge would reject | without a person in the loop the run just ends with `reject` | `interrupt()` pauses the run in the checkpoint and asks a person: retry, accept or cancel; the answer resumes it with `Command(resume=...)` | approve (after `retry`) |
-| 14 | `breaker` | worker-2's backend is down for four runs in a row (every call fails) | each new run retries the dead backend 3 times from scratch | a circuit breaker shared across runs: after 2 failed runs it skips the call (straight to the fallback); after a 30 s cooldown one probe, with no retries, finds it back and closes it |
+| 14 | `breaker` | worker-2's backend is down for four runs in a row (every call fails) | each new run retries the dead backend 3 times from scratch | a circuit breaker shared across runs: after 2 failed runs it skips the call (straight to the fallback); after a 30 s cooldown one probe, with no retries, finds it back and closes it | approve |
+| 15 | `flawed` | worker-3 writes a good section with one wrong figure; the judge spots it but still scores it 7/10 | nothing - the section passed, so nothing is redone | the judge's notes on approved sections are printed in the report, above the text, and the verdict line points to them | approve, with notes |
 
 ### Real output: the crash scenario
 
@@ -318,7 +319,7 @@ The probe gets one try and no retries, so checking a backend that is still down 
 call. The state lives in this process's memory; several processes would need a shared store
 (Redis, a database row) to agree on it.
 
-### Real output: summary of all fourteen
+### Real output: summary of all fifteen
 
 ```
 scenario           crashed?        final verdict       calls per agent
@@ -336,6 +337,7 @@ inconsistent       no              approve             planner=1, worker-1=1, wo
 hung               no              approve             planner=1, worker-1=1, worker-2=1, worker-3=2, fallback-worker=1, judge=2
 human              paused -> retry  approve             planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=4, judge=3
 breaker            no              approve             planner=5, worker-1=5, worker-2=7, worker-3=5, fallback-worker=4, judge=9
+flawed             no              approve (notes on 1 section)  planner=1, worker-1=1, worker-2=1, worker-3=1, judge=1
 ```
 
 The call counts are the proof: retries and resumes touch only the agent that failed. In `crash`,
@@ -748,6 +750,44 @@ three sets of texts once, one per plan, then has Claude score the same texts wit
 The pipeline is unchanged. Making a pass permanent would hide the flip, but the faults were real
 every time, so it would also hide those. A 6 is better read as "check this" than as "approved".
 
+### v1.2: what the judge finds in sections it approves
+
+The same reviews show a bigger gap. The 12 reviews gave 29 passing scores, and **all 29 came with
+written criticism**. The pipeline threw it away: the notes were printed only for sections below
+the bar, so the reader of an approved report saw "All subtasks passed review" and a 7. Some of
+those notes change the conclusion:
+
+| what the approved section says | what the judge wrote about it | score |
+|---|---|---|
+| payback in 7.6 months | ignores about EUR 2,500 a month of running cost the section lists itself: roughly 11 months | 7, in all four reviews |
+| payback in under 2 years | ignores about $13.2k a year of licenses and usage: closer to 3 years | 7, in both reviews |
+
+Since v1.2 every final report prints the judge's notes on approved sections, above the text they
+refer to, and the verdict line names those sections. `python -m pipeline --scenario flawed --report`
+(offline stub, shortened):
+
+```
+Verdict: APPROVE - All subtasks passed review. The judge left notes on sections that passed: ['plan']. Read them in the report.
+
+## Action plan  (by worker-3, score 7/10)
+> PASSED WITH NOTES, not fixed: The payback ignores the EUR 2,500 a month running cost that the section itself lists.
+On a net saving of EUR 5,375 a month, payback is about 11 months, not 7.6.
+
+Action plan: build the invoice-matching agent [...] It costs EUR 60,000 to build and about EUR 2,500 a month to run.
+It saves EUR 7,875 a month in handling time, so it pays back in 7.6 months.
+```
+
+- **The decision is still `approve`.** With notes on 29 of 29 passes, a separate "approved with
+  notes" decision would replace `approve` in practice and tell you nothing. The text of the notes
+  is what helps, so that is what the reader gets. In code, `verdict["flagged"]` lists the sections.
+- **It shows the errors, it doesn't fix them.** The section still says 7.6 months. A last
+  correction round could use the notes, but it could also add new mistakes, so it needs measuring.
+- **Limits:** the 29 passes are repeated reviews of nine texts, on one task and one model. The
+  stub's note in `flawed` is scripted, since a stub can't check arithmetic; the evidence is
+  `docs/eval/judge.jsonl`. v1.2 itself has not been run on Claude.
+- **With the judge down there are no notes.** The rule-based checks can't see a wrong figure, so
+  the same text ends `approve_unreviewed` with nothing written next to it.
+
 ## What to take away
 
 1. **Parallel branches share a fate by default.** LangGraph supersteps are transactional: if one
@@ -803,6 +843,9 @@ every time, so it would also hide those. A 6 is better read as "check this" than
 12. **Make shared decisions in the plan.** Parallel workers can't see each other, so a choice
     that two of them need has to be made before they start. Telling them to stay generic only
     moves the conflict to the judge.
+13. **A pass is not a clean bill of health.** A quality gate boils a review down to pass or fail,
+    and the reasons are easy to lose on the way. If the judge wrote something down, show it to
+    the reader, above all when the answer was approved (scenario 15).
 
 ## Layout
 
@@ -815,7 +858,7 @@ src/pipeline/
                 model-free fallbacks: template_plan, rule_based_review
   agents.py     planner, worker, judge, routing; one retry-then-fall-back rule; Resilience switches
   graph.py      StateGraph wiring, Send fan-out, RetryPolicy on every node, InMemorySaver or SqliteSaver
-  scenarios.py  the fourteen scenarios and the runner (crash -> resume, pause -> answer, runs in a row)
+  scenarios.py  the fifteen scenarios and the runner (crash -> resume, pause -> answer, runs in a row)
   studio.py     one graph per scenario for LangGraph Studio / `langgraph dev`
   trace.py      timestamped event log
   usage.py      tokens and estimated cost per agent (list prices, fallback attempts priced per model)
@@ -836,7 +879,7 @@ scripts/eval_judge.py     has the judge score the same texts repeatedly; results
   scenario 3. With it, a planner or judge failure crashes the run too; the tests cover both.
 - With Claude, each scenario takes roughly 30-90 s and a handful of model calls; the judge is the
   slowest step. With the stub, the first thirteen run in about 22 s; `breaker` runs five times
-  in a row and adds about 10 s.
+  in a row and adds about 10 s; `flawed` adds about 1 s.
 - **A missed deadline closes the request.** The worker's deadline is also passed to the backend,
   and `ClaudeLLM` makes it the SDK's request timeout (`client.with_options(timeout=...)`). When
   it passes, the SDK closes the HTTP connection itself and raises `APITimeoutError`, mapped to
