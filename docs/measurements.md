@@ -15,6 +15,7 @@ What the pipeline did with real model calls. Back to the
 - [v1.1: redos run one at a time](#v11-redos-run-one-at-a-time)
 - [Does the judge change its mind about the same text?](#does-the-judge-change-its-mind-about-the-same-text)
 - [v1.2: what the judge finds in sections it approves](#v12-what-the-judge-finds-in-sections-it-approves)
+- [Would a last correction pass fix what the judge found?](#would-a-last-correction-pass-fix-what-the-judge-found)
 
 ## Claude (`claude-opus-5-5`) on the recover scenario
 
@@ -460,3 +461,44 @@ It saves EUR 7,875 a month in handling time, so it pays back in 7.6 months.
   `docs/eval/judge.jsonl`. v1.2 itself has not been run on Claude.
 - **With the judge down there are no notes.** The rule-based checks can't see a wrong figure, so
   the same text ends `approve_unreviewed` with nothing written next to it.
+
+## Would a last correction pass fix what the judge found?
+
+v1.2 shows the reader the errors in approved sections but leaves them there. Before building a
+correction step, [`scripts/eval_correct.py`](../scripts/eval_correct.py) measured one. It takes the
+nine texts and the judge's notes already saved in `eval/judge.jsonl` and gives each section back
+to a worker with its notes. Then Claude compares old and new text twice, and the pipeline's judge
+scores the corrected sets twice (`eval/correct.jsonl`, $1.28).
+
+**It fixes the errors that matter.** Neither check found a major problem left untouched:
+
+| problems in the notes | really fixed | only a caveat added | partly | belongs to another section |
+|---|---|---|---|---|
+| major (change a figure or a decision), 14 | 11 / 10 | 1 / 2 | 1 / 1 | 1 / 1 |
+| smaller, 23 / 24 | 17 / 19 | 5 / 3 | 1 / 2 | 0 / 0 |
+
+(First check / second check.) The figures in the three financial sections were also redone by hand,
+and all of them add up: the two wrong paybacks went from 7.6 to 11.8 months and from "under 2" to
+about 3 years. In a third section the payback went from about 12 months to 3.5 years, because a saving
+the judge doubted was taken out of the base case.
+
+**It breaks little, but not nothing.** The errors come from fixing sections one by one:
+
+- Set 2, section 1 was corrected first and says the budget has no pilot split. Section 2, corrected
+  next, added one. Both checks caught this.
+- Set 3, sections 1 and 2 got stricter conditions for phase 2. Section 3 still lists the old ones.
+  The checks missed it; the judge saw it when scoring.
+- The only new error the checks called major, twice, was a false alarm: the "invented" 4-hour
+  baseline is in the plan, which the checker doesn't get to see.
+
+**It has a price:**
+
+- **Length.** The nine sections grew from 2,784 to 4,516 words (+62%), although the prompt asks to
+  keep the length. The worst case more than doubled.
+- **Money.** $0.050 per correction, so $0.15 for a run with three: it would almost double the $0.173 of a
+  `happy` run, before any second review.
+- **No clean result.** The judge still wrote criticism about every corrected section. The mean
+  score went up by 0.8, up in 7 of 9 sections, but one point is within the judge's own noise.
+
+**Limits:** one correction per section, nine texts, one task, and one model that writes, corrects,
+checks and scores. Set 2's notes come from its second review, the one in which all three sections passed.

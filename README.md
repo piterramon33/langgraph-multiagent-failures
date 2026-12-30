@@ -237,6 +237,7 @@ langgraph.json  registers the Studio graphs
 scripts/make_gif.py  redraws docs/demo.gif from a real run (needs Pillow: pip install -e .[gif])
 scripts/eval_fallback.py  repeats happy and recover on one fixed plan; results in docs/eval/
 scripts/eval_judge.py     has the judge score the same texts repeatedly; results in docs/eval/
+scripts/eval_correct.py   has a worker fix what the judge criticised; results in docs/eval/
 ```
 
 ## Notes
