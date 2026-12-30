@@ -17,7 +17,7 @@ from .scenarios import DEFAULT_TASK, SCENARIOS, Outcome, resume_run, run_scenari
 from .usage import AgentUsage, total
 
 
-AGENT_ORDER = ["planner", "worker-1", "worker-2", "worker-3", "fallback-worker", "judge"]
+AGENT_ORDER = ["planner", "worker-1", "worker-2", "worker-3", "fallback-worker", "judge", "corrector"]
 
 
 def fmt_calls(calls: dict[str, int]) -> str:
@@ -43,8 +43,9 @@ def fmt_usage(usage: dict[str, AgentUsage]) -> str:
 
 def fmt_verdict(v: dict) -> str:
     """The decision, plus how many approved sections carry notes from the judge."""
-    n = len(v.get("flagged", []))
-    return v["decision"].upper() + (f" (notes on {n} section{'s' if n > 1 else ''})" if n else "")
+    n, fixed = len(v.get("flagged", [])), len(v.get("corrected", []))
+    notes = f"notes on {n} section{'s' if n > 1 else ''}" + (f", {fixed} corrected" if fixed else "")
+    return v["decision"].upper() + (f" ({notes})" if n else "")
 
 
 def show(console: Console, out: Outcome, show_report: bool) -> None:
@@ -92,6 +93,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--report", action="store_true", help="print the final report of each run")
     p.add_argument("--human", choices=["retry", "accept", "cancel"],
                    help="your answer when a run pauses for a person (scenario 'human')")
+    p.add_argument("--correct-below", type=int, metavar="SCORE",
+                   help="rewrite approved sections that scored below SCORE, using the judge's notes "
+                        "(off by default; 8 is the value suggested in docs/measurements.md)")
     p.add_argument("--db", help="keep checkpoints in this SQLite file: a crashed or paused run is "
                                 "left there, to be resumed by another process with --resume")
     p.add_argument("--resume", metavar="RUN_ID", help="resume a run saved with --db (needs --db)")
@@ -110,7 +114,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.resume:
         console.rule(f"[bold]resume {args.resume}[/bold]  (new process, checkpoints from {args.db})")
         try:
-            out = resume_run(args.resume, llm, checkpointer, answer=args.human, console=console)
+            out = resume_run(args.resume, llm, checkpointer, answer=args.human, console=console,
+                             correct_below=args.correct_below)
         except ValueError as e:
             console.print(f"[red]{e}[/red]")
             return 2
@@ -124,6 +129,8 @@ def main(argv: list[str] | None = None) -> int:
         sc = SCENARIOS[key]
         if args.human and sc.human_answers:
             sc = replace(sc, human_answers=[args.human])
+        if args.correct_below is not None:
+            sc = replace(sc, resilience=replace(sc.resilience, correct_below=args.correct_below))
         console.rule(f"[bold]{i}/{len(keys)}  {sc.title}[/bold]  ({key})")
         console.print(f"[italic]{sc.story}[/italic]\n")
         if checkpointer is None:

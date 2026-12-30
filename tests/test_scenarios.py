@@ -3,11 +3,14 @@
 from dataclasses import replace
 
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
 
-from pipeline.agents import Resilience
-from pipeline.faults import Fault
+from pipeline.agents import Deps, Resilience
+from pipeline.faults import Fault, FaultInjector
+from pipeline.graph import build_graph, make_serde
 from pipeline.llm import StubLLM
 from pipeline.scenarios import NAIVE, SCENARIOS, Scenario, run_scenario
+from pipeline.trace import Tracer
 
 
 @pytest.fixture
@@ -272,6 +275,95 @@ def test_with_the_judge_down_nobody_notices_the_wrong_figure(llm):
     v = out.state["verdict"]
     assert v["decision"] == "approve_unreviewed" and v["flagged"] == []
     assert "7.6 months" in out.state["final_report"]
+
+
+# -- the corrector: fixing what the judge noted ---------------------------------
+
+
+class NotesLLM(StubLLM):
+    """A judge that leaves a note on every section, with chosen scores. Records corrector calls."""
+
+    def __init__(self, scores):
+        super().__init__(latency=0.01)
+        self.scores, self.fixes = scores, []
+
+    def judge(self, task, subtasks, results):
+        report = super().judge(task, subtasks, results)
+        for s in report.scores:
+            s.score, s.issues = self.scores[s.subtask_id], f"note on {s.subtask_id}"
+        return report
+
+    def correct(self, task, subtask, draft, notes, context, timeout=None):
+        self.fixes.append((subtask.id, notes, [c["output"] for c in context]))
+        return super().correct(task, subtask, draft, notes, context, timeout)
+
+
+CORRECT = Resilience(correct_below=8)
+
+
+def test_corrector_fixes_the_figure_and_says_nobody_reviewed_it(llm):
+    out = run("corrected", llm)
+    v, report = out.state["verdict"], out.state["final_report"]
+    assert out.decision == "approve" and out.calls == {**ONE_EACH, "corrector": 1}
+    assert v["corrected"] == ["plan"] and v["uncorrected"] == {}
+    assert "pays back in about 11 months" in report and "pays back in 7.6 months" not in report
+    assert "corrected but not reviewed again" in report and "nobody reviewed the new one" in report
+    plan = next(r for r in out.state["results"] if r["subtask_id"] == "plan")
+    assert plan["worker"] == "worker-3, then corrector" and v["scores"]["plan"] == 7
+
+
+def test_only_sections_below_the_limit_are_corrected_one_at_a_time_in_plan_order():
+    spy = NotesLLM({"landscape": 7, "risks": 8, "plan": 6})
+    out = run_adhoc(spy, {}, CORRECT)
+    v = out.state["verdict"]
+    assert v["flagged"] == ["landscape", "risks", "plan"] and v["corrected"] == ["landscape", "plan"]
+    assert [(sid, notes) for sid, notes, _ in spy.fixes] == [
+        ("landscape", "note on landscape"), ("plan", "note on plan")]
+    # The second correction already sees the first one's new text.
+    assert "Corrected after the judge's notes" in spy.fixes[1][2][0]
+    assert out.state["final_report"].count("not fixed: note on risks") == 1
+
+
+@pytest.mark.parametrize("kind,calls", [("permanent", 1), ("transient", 3), ("bad_output", 1)])
+def test_a_failed_correction_keeps_the_approved_text(llm, kind, calls):
+    # bad_output: a short non-answer, which must not replace a section that passed.
+    out = run_adhoc(llm, {"worker-3": Fault("flawed_output"), "corrector": Fault(kind)}, CORRECT)
+    v, report = out.state["verdict"], out.state["final_report"]
+    assert not out.crashed and out.decision == "approve" and out.calls["corrector"] == calls
+    assert v["corrected"] == [] and list(v["uncorrected"]) == ["plan"]
+    assert "pays back in 7.6 months" in report and "PASSED WITH NOTES, not fixed" in report
+
+
+def test_a_run_stopped_before_the_corrector_resumes_with_it_switched_off(llm):
+    saver, cfg = InMemorySaver(serde=make_serde()), {"configurable": {"thread_id": "t"}}
+
+    def build(resilience):
+        return build_graph(Deps(llm=llm, faults=FaultInjector({"worker-3": Fault("flawed_output")}),
+                                trace=Tracer(quiet=True), resilience=resilience), saver)
+
+    on, off = build(CORRECT), build(Resilience())
+    on.invoke({"task": "t"}, cfg, interrupt_before=["corrector"])
+    assert on.get_state(cfg).next == ("corrector",)
+    state = off.invoke(None, cfg)
+    assert state["verdict"]["corrected"] == [] and "PASSED WITH NOTES, not fixed" in state["final_report"]
+
+
+def test_a_hung_corrector_meets_the_deadline(llm):
+    out = run_adhoc(llm, {"worker-3": Fault("flawed_output"), "corrector": Fault("hang")},
+                    Resilience(correct_below=8, worker_timeout=0.5))
+    assert out.decision == "approve" and out.calls["corrector"] == 2  # timeouts get 2 attempts
+    assert "no answer after" in out.state["verdict"]["uncorrected"]["plan"]
+
+
+@pytest.mark.parametrize("answer,fixed", [("accept", ["plan"]), ("cancel", [])])
+def test_with_a_person_in_the_loop_corrections_wait_for_the_answer(llm, answer, fixed):
+    sc = replace(SCENARIOS["corrected"], human_answers=[answer],
+                 resilience=Resilience(correct_below=8, human_review=True),
+                 faults={"worker-2": Fault("permanent"), "fallback-worker": Fault("permanent"),
+                         "worker-3": Fault("flawed_output")})
+    out = run_scenario(sc, llm, quiet=True)
+    assert out.answers == [answer] and out.state["verdict"]["corrected"] == fixed
+    assert out.calls.get("corrector", 0) == len(fixed)
 
 
 def test_report_panel_prints_bracketed_text_literally(monkeypatch, capsys):

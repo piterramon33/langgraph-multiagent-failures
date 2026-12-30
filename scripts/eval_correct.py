@@ -38,17 +38,9 @@ from eval_judge import PASS_SCORE, paid, review
 
 from pipeline.llm import make_llm
 from pipeline.scenarios import DEFAULT_TASK
+from pipeline.state import Section, SubTask
 
 SLOTS = ("1", "2", "3")
-
-CORRECT_SYSTEM = (
-    "You are a specialist worker making the last edit to a section you wrote. A reviewer approved it "
-    "but listed problems. Fix those problems and change nothing else: keep the structure, the choices "
-    "and the wording of everything the reviewer did not question. Redo any calculation a fix affects, "
-    "in every place where its result appears. Not every note can be fixed here: if it needs a fact you "
-    "were not given, do not invent one, say in the text that the figure is an assumption to confirm; if "
-    "it is really about another section, leave it. Never contradict the fixed decisions or the other "
-    "sections. Keep it about as long as it was. Return only the corrected section.")
 
 CHECK_SYSTEM = (
     "You check edits. For each section you get the reviewer's notes, the text before the edit and the "
@@ -94,24 +86,10 @@ def approved_review(reviews: list[dict], n: int) -> dict:
 def correct(llm, texts: dict, notes: dict, slot: str, so_far: dict[str, str]) -> dict:
     """Correct one section. ``so_far``: text of the sections already corrected in this set."""
     me = texts["sections"][int(slot) - 1]
-    others = "\n\n".join(
-        f'<section title="{s["title"]}">\n{so_far.get(str(i), s["output"])}\n</section>'
-        for i, s in enumerate(texts["sections"], start=1) if str(i) != slot)
-    prompt = (f"Overall task: {DEFAULT_TASK}\n\nYour subtask: {me['title']}\n{me['instructions']}\n\n"
-              f"The other sections of the same report:\n\n{others}\n\n"
-              f"<your_section>\n{me['output']}\n</your_section>\n\n"
-              f"<reviewer_notes>\n{notes[slot]}\n</reviewer_notes>")
-
-    def call() -> str:
-        if llm.name == "stub":
-            return me["output"] + " (corrected)"
-        response = llm._call(llm.client.beta.messages.create, max_tokens=8000, system=CORRECT_SYSTEM,
-                             messages=[{"role": "user", "content": prompt}], output_config={"effort": "low"})
-        if response.stop_reason == "max_tokens":
-            raise RuntimeError("correction cut off at max_tokens")
-        return "".join(b.text for b in response.content if b.type == "text").strip()
-
-    output, cost = paid(llm, call)
+    others = [Section(title=s["title"], output=so_far.get(str(i), s["output"]))
+              for i, s in enumerate(texts["sections"], start=1) if str(i) != slot]
+    subtask = SubTask(id=me["id"], title=me["title"], instructions=me["instructions"])
+    output, cost = paid(llm, lambda: llm.correct(DEFAULT_TASK, subtask, me["output"], notes[slot], others))
     return {"type": "correction", "set": texts["set"], "slot": slot, "output": output, "cost": round(cost, 4)}
 
 

@@ -31,6 +31,10 @@ class LLM(Protocol):
 
     def judge(self, task: str, subtasks: list[SubTask], results: list[WorkerResult]) -> JudgeReport: ...
 
+    # Rewrite an approved section to fix what the judge noted. ``context``: the other sections.
+    def correct(self, task: str, subtask: SubTask, draft: str, notes: str,
+                context: list[Section], timeout: Optional[float] = None) -> str: ...
+
 
 # ---------------------------------------------------------------------------
 # Model-free fallbacks: what the graph uses when the planner or judge is down
@@ -95,6 +99,8 @@ FLAWED_NOTE = (
     "The payback ignores the EUR 2,500 a month running cost that the section itself lists. On a net "
     "saving of EUR 5,375 a month, payback is about 11 months, not 7.6."
 )
+FIXED_ENDING = ("a month in handling time, or EUR 5,375 after the running cost, so it pays back in "
+                "about 11 months.")
 
 
 class StubLLM:
@@ -134,10 +140,29 @@ class StubLLM:
                 s.score, s.issues = 7, FLAWED_NOTE
         return report
 
+    def correct(self, task: str, subtask: SubTask, draft: str, notes: str,
+                context: list[Section], timeout: Optional[float] = None) -> str:
+        time.sleep(self.latency)
+        if draft == FLAWED_OUTPUT:  # scripted, like the note it answers
+            return draft.replace("a month in handling time, so it pays back in 7.6 months.", FIXED_ENDING)
+        return f"{draft} (Corrected after the judge's notes.)"
+
 
 # ---------------------------------------------------------------------------
 # Real Claude backend
 # ---------------------------------------------------------------------------
+
+
+# The prompt measured by scripts/eval_correct.py (docs/measurements.md). Change it and those
+# numbers no longer describe it.
+CORRECT_SYSTEM = (
+    "You are a specialist worker making the last edit to a section you wrote. A reviewer approved it "
+    "but listed problems. Fix those problems and change nothing else: keep the structure, the choices "
+    "and the wording of everything the reviewer did not question. Redo any calculation a fix affects, "
+    "in every place where its result appears. Not every note can be fixed here: if it needs a fact you "
+    "were not given, do not invent one, say in the text that the figure is an assumption to confirm; if "
+    "it is really about another section, leave it. Never contradict the fixed decisions or the other "
+    "sections. Keep it about as long as it was. Return only the corrected section.")
 
 
 class ClaudeLLM:
@@ -267,6 +292,25 @@ class ClaudeLLM:
             prompt=f"Overall task: {task}\n\n{blocks}",
             effort="medium",
         )
+
+    def correct(self, task: str, subtask: SubTask, draft: str, notes: str,
+                context: list[Section], timeout: Optional[float] = None) -> str:
+        others = "\n\n".join(f'<section title="{c["title"]}">\n{c["output"]}\n</section>' for c in context)
+        prompt = (f"Overall task: {task}\n\nYour subtask: {subtask.title}\n{subtask.instructions}\n\n"
+                  f"The other sections of the same report:\n\n{others}\n\n"
+                  f"<your_section>\n{draft}\n</your_section>\n\n"
+                  f"<reviewer_notes>\n{notes}\n</reviewer_notes>")
+        client = self.client if timeout is None else self.client.with_options(timeout=timeout)
+        response = self._call(
+            client.beta.messages.create,
+            max_tokens=8000,
+            system=CORRECT_SYSTEM,
+            messages=[{"role": "user", "content": prompt}],
+            output_config={"effort": "low"},
+        )
+        if response.stop_reason == "max_tokens":
+            raise PermanentAgentError("the correction was cut off at the token limit")
+        return "".join(b.text for b in response.content if b.type == "text").strip()
 
 
 def make_llm(kind: str = "auto", latency: float = 0.5) -> LLM:

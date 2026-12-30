@@ -1,11 +1,13 @@
-"""The four agent roles: planner, worker (x3, in parallel), fallback worker, judge.
+"""The agent roles: planner, worker (x3, in parallel), fallback worker, judge, and an optional
+corrector that fixes what the judge noted in sections it approved.
 
 Every role follows the same failure rules, so no single agent can take the run down:
 
 * transient error, retries left      -> re-raise; LangGraph's RetryPolicy re-runs that node only
 * transient error, retries exhausted -> treat like a permanent error (below)
 * permanent error                    -> fall back: failure record (worker), template plan
-                                        (planner), rule-based checks (judge)
+                                        (planner), rule-based checks (judge), the text that was
+                                        already approved (corrector)
 
 With ``Resilience.isolate=False`` (the naive graph) every error propagates instead.
 """
@@ -21,7 +23,7 @@ from langgraph.graph import END
 from langgraph.types import Send, interrupt
 
 from .breaker import CircuitBreaker
-from .faults import AgentTimeoutError, FaultInjector, TransientAgentError
+from .faults import AgentTimeoutError, FaultInjector, PermanentAgentError, TransientAgentError
 from .llm import FLAWED_OUTPUT, LLM, rule_based_review, template_plan
 from .state import PipelineState, Section, SubTask, Verdict, WorkerInput, WorkerResult
 from .trace import Tracer
@@ -66,6 +68,10 @@ class Resilience:
     breaker: bool = False
     breaker_threshold: int = 2
     breaker_cooldown: float = 30.0
+    # Last pass: rewrite approved sections that scored below this and carry notes from the judge.
+    # None = off, the notes are only shown. Off by default: it fixes most of the errors that
+    # matter, but costs a call per section, makes the text longer, and nobody reviews the result.
+    correct_below: Optional[int] = None
 
 
 def call_with_deadline(fn, timeout: float, abandon: threading.Event, who: str):
@@ -138,6 +144,19 @@ def make_nodes(d: Deps):
     def crash(agent: str, err: Exception) -> None:
         trace(agent, f"CRASH {err} -> unhandled, the run aborts")
 
+    def call_model(agent: str, fault: Optional[str], fn):
+        """Call the backend for ``agent``: metered, under the deadline if there is one."""
+        abandon = threading.Event()
+
+        def call():
+            if fault == "hang":  # simulated: blocks, then answers as if nothing happened
+                if abandon.wait(faults.faults[agent].hang_seconds):
+                    return ""  # abandoned by the deadline; the node has moved on
+            with meter.agent(agent):  # usage is attributed per thread, so enter it here
+                return fn()
+
+        return call() if timeout is None else call_with_deadline(call, timeout + grace, abandon, agent)
+
     # -- planner -------------------------------------------------------------
     def planner(state: PipelineState, config: RunnableConfig) -> dict:
         task = state["task"]
@@ -199,15 +218,6 @@ def make_nodes(d: Deps):
         probe = ", breaker probe: one try, no retries" if gate == "probe" else ""
         trace(name, f"start '{st.id}' (attempt {attempt}{given}{probe})")
 
-        abandon = threading.Event()
-
-        def call() -> str:
-            if fault == "hang":  # simulated: blocks, then answers as if nothing happened
-                if abandon.wait(faults.faults[name].hang_seconds):
-                    return ""  # abandoned by the deadline; the node has moved on
-            with meter.agent(name):  # usage is attributed per thread, so enter it here
-                return llm.work(inp["task"], st, inp["feedback"], ctx or None, timeout=timeout)
-
         try:
             if fault in ("transient", "permanent"):
                 faults.raise_for(name, fault, attempt)
@@ -217,10 +227,9 @@ def make_nodes(d: Deps):
                 output = GENERIC_OUTPUT
             elif fault == "flawed_output":
                 output = FLAWED_OUTPUT
-            elif timeout is None:
-                output = call()
             else:
-                output = call_with_deadline(call, timeout + grace, abandon, name)
+                output = call_model(name, fault, lambda: llm.work(
+                    inp["task"], st, inp["feedback"], ctx or None, timeout=timeout))
         except TransientAgentError as e:
             if gate == "probe":  # one try only: a retried probe would hammer a dead backend
                 trace(name, f"FAIL (transient) {e} -> the probe failed")
@@ -308,12 +317,14 @@ def make_nodes(d: Deps):
         missing = failed if final else []
         below_bar = low if final else []
         # A pass is a score, not a clean bill: the judge often lists real errors in a section it
-        # approves. Nothing will fix them after this point, so at least the reader must see them.
+        # approves. The reader must see them, and the corrector (if it is on) works from them.
         flagged = [] if decision == "revise" else [
             r["subtask_id"] for r in ok
             if r["subtask_id"] not in low and notes.get(r["subtask_id"], "").strip()]
         for sid in flagged:
-            trace("judge", f"'{sid}' passed with {scores[sid]}/10, with notes that nothing will act on: {notes[sid]}")
+            fix = res.correct_below is not None and scores[sid] < res.correct_below
+            trace("judge", f"'{sid}' passed with {scores[sid]}/10, with notes that "
+                           f"{'go to the corrector' if fix else 'nothing will act on'}: {notes[sid]}")
         gaps = "; ".join(filter(None, [
             f"{missing} could not be produced" if missing else "",
             f"{below_bar} scored below the bar and are flagged in the report" if below_bar else "",
@@ -331,7 +342,7 @@ def make_nodes(d: Deps):
         trace("judge", f"verdict: {decision.upper()} - {summary}")
 
         verdict = Verdict(decision=decision, reviewed_by=reviewed_by, decided_by="judge", round=rnd, scores=scores,
-                          missing=missing, below_bar=below_bar, flagged=flagged,
+                          missing=missing, below_bar=below_bar, flagged=flagged, corrected=[], uncorrected={},
                           redo=redo if decision == "revise" else [], notes=notes, summary=summary)
         update: dict = {"verdict": verdict}
         if decision == "revise":
@@ -374,7 +385,67 @@ def make_nodes(d: Deps):
             return next_redo(state)
         if res.human_review and v["decision"] in ("approve_degraded", "reject"):
             return "human_review"  # shipping less than the full answer: a person decides
-        return END
+        return route_to_corrector(state)
+
+    # -- corrector -----------------------------------------------------------
+    def to_correct(state: PipelineState) -> list[SubTask]:
+        """Approved sections still waiting for a correction, in plan order."""
+        v = state["verdict"]
+        if res.correct_below is None or v["decision"] not in ("approve", "approve_degraded"):
+            return []
+        return [s for s in state["subtasks"]
+                if s.id in v["flagged"] and v["scores"][s.id] < res.correct_below
+                and s.id not in v["corrected"] and s.id not in v["uncorrected"]]
+
+    def route_to_corrector(state: PipelineState):
+        return "corrector" if to_correct(state) else END
+
+    def corrector(state: PipelineState, config: RunnableConfig) -> dict:
+        """Fix one approved section with the judge's notes; the graph loops here until none is left.
+
+        One at a time, so each correction sees the ones before it. This is an improvement to an
+        answer that already passed, so it must never cost the run: if it fails, or comes back
+        with half the text gone, the approved section stays, with its notes."""
+        pending = to_correct(state)
+        if not pending:  # stopped right here, then resumed with the corrector switched off
+            return {}
+        st, v = pending[0], state["verdict"]
+        results = {r["subtask_id"]: r for r in state.get("results", [])}
+        old, name = results[st.id], "corrector"
+        others = [Section(title=s.title, output=results[s.id]["output"]) for s in state["subtasks"]
+                  if s.id != st.id and results.get(s.id, {}).get("status") == "ok"]
+        attempt, fault = faults.check(name, st.id, run_of(config))
+        trace(name, f"fixing '{st.id}' with the judge's notes (attempt {attempt})")
+
+        def finish(update: dict, new: Optional[WorkerResult] = None) -> dict:
+            verdict = Verdict(**{**v, **update})
+            if new:
+                results[st.id] = new
+            return {"verdict": verdict, "results": [new] if new else [],
+                    "final_report": build_report(state, results, verdict)}
+
+        try:
+            if fault in ("transient", "permanent"):
+                faults.raise_for(name, fault, attempt)
+            if fault == "bad_output":
+                output = BAD_OUTPUT
+            else:
+                output = call_model(name, fault, lambda: llm.correct(
+                    state["task"], st, old["output"], v["notes"][st.id], others, timeout=timeout))
+            if len(output.split()) < len(old["output"].split()) / 2:
+                raise PermanentAgentError(f"{name}: the correction lost more than half of the text")
+        except Exception as e:
+            if isinstance(e, TransientAgentError):
+                if retry_or_fall_back(name, e, attempt):
+                    raise
+            elif not res.isolate:
+                crash(name, e)
+                raise
+            trace(name, f"FAIL {e} -> keeping the approved text of '{st.id}', with its notes")
+            return finish({"uncorrected": {**v["uncorrected"], st.id: str(e)}})
+        trace(name, f"done '{st.id}' ({len(old['output'])} -> {len(output)} chars), not reviewed again")
+        return finish({"corrected": v["corrected"] + [st.id]},
+                      WorkerResult(**{**old, "worker": f"{old['worker']}, then {name}", "output": output}))
 
     # -- human review ----------------------------------------------------------
     OPTIONS = {
@@ -422,10 +493,10 @@ def make_nodes(d: Deps):
         return {"verdict": verdict, "final_report": build_report(state, results, verdict)}
 
     def route_after_human(state: PipelineState):
-        return next_redo(state) if state["verdict"]["decision"] == "revise" else END
+        return next_redo(state) if state["verdict"]["decision"] == "revise" else route_to_corrector(state)
 
     return (planner, fan_out, run_worker, judge, route_after_judge, human_review, route_after_human,
-            route_after_fallback)
+            route_after_fallback, corrector, route_to_corrector)
 
 
 def build_report(state: PipelineState, results: dict, v: Verdict) -> str:
@@ -434,6 +505,9 @@ def build_report(state: PipelineState, results: dict, v: Verdict) -> str:
         lines.append("Note: the planner was down; this report follows the built-in template plan.")
     if v["reviewed_by"] == "rules":
         lines.append("Note: the LLM judge was down; scores below come from rule-based checks only.")
+    if v.get("corrected"):
+        lines.append(f"Note: {v['corrected']} were rewritten after the review. The scores are for the "
+                     "earlier text; nobody reviewed the new one.")
     lines.append("")
     for s in state["subtasks"]:
         r: Optional[WorkerResult] = results.get(s.id)
@@ -446,6 +520,8 @@ def build_report(state: PipelineState, results: dict, v: Verdict) -> str:
         else:
             lines += [f"## {s.title}  (by {r['worker']}, score {v['scores'].get(s.id)}/10)"]
             if s.id in v.get("flagged", []):  # .get: runs saved by an older version lack the key
-                lines += [f"> PASSED WITH NOTES, not fixed: {' '.join(v['notes'][s.id].split())}", ""]
+                done = ("corrected but not reviewed again. Notes on the earlier text"
+                        if s.id in v.get("corrected", []) else "not fixed")
+                lines += [f"> PASSED WITH NOTES, {done}: {' '.join(v['notes'][s.id].split())}", ""]
             lines += [r["output"], ""]
     return "\n".join(lines)

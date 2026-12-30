@@ -8,7 +8,8 @@ runs on Claude are in [measurements.md](measurements.md).
 - [The human scenario](#the-human-scenario)
 - [Resume after a restart](#resume-after-a-restart)
 - [The breaker scenario](#the-breaker-scenario)
-- [Summary of all fifteen](#summary-of-all-fifteen)
+- [The corrected scenario](#the-corrected-scenario)
+- [Summary of all sixteen](#summary-of-all-sixteen)
 - [Deadlines on Claude: what a cut request does](#deadlines-on-claude-what-a-cut-request-does)
 
 ## The judge-down scenario
@@ -162,7 +163,29 @@ The probe gets one try and no retries, so checking a backend that is still down 
 call. The state lives in this process's memory; several processes would need a shared store
 (Redis, a database row) to agree on it.
 
-## Summary of all fifteen
+## The corrected scenario
+
+`python -m pipeline --scenario corrected --report`: the judge approves a section with 7/10 and writes
+down that its payback figure is wrong. The corrector gets the section and the notes (shortened):
+
+```
+  1.29s  judge            'plan' passed with 7/10, with notes that go to the corrector: The payback ignores the EUR 2,500 a month running cost [...]
+  1.29s  judge            verdict: APPROVE - All subtasks passed review. The judge left notes on sections that passed: ['plan']. Read them in the report.
+  1.34s  corrector        fixing 'plan' with the judge's notes (attempt 1)
+  2.00s  corrector        done 'plan' (278 -> 320 chars), not reviewed again
+
+Note: ['plan'] were rewritten after the review. The scores are for the earlier text; nobody reviewed the new one.
+
+## Action plan  (by worker-3, then corrector, score 7/10)
+> PASSED WITH NOTES, corrected but not reviewed again. Notes on the earlier text: The payback ignores the EUR 2,500 a month [...]
+
+[...] It saves EUR 7,875 a month in handling time, or EUR 5,375 after the running cost, so it pays back in about 11 months.
+```
+
+The stub's fix is scripted, like the note it answers. What a real correction does is in
+[measurements.md](measurements.md#would-a-last-correction-pass-fix-what-the-judge-found).
+
+## Summary of all sixteen
 
 ```
 scenario           crashed?        final verdict       calls per agent
@@ -181,6 +204,7 @@ hung               no              approve             planner=1, worker-1=1, wo
 human              paused -> retry  approve             planner=1, worker-1=1, worker-2=1, worker-3=1, fallback-worker=4, judge=3
 breaker            no              approve             planner=5, worker-1=5, worker-2=7, worker-3=5, fallback-worker=4, judge=9
 flawed             no              approve (notes on 1 section)  planner=1, worker-1=1, worker-2=1, worker-3=1, judge=1
+corrected          no              approve (notes on 1 section, 1 corrected)  planner=1, worker-1=1, worker-2=1, worker-3=1, judge=1, corrector=1
 ```
 
 The call counts are the proof: retries and resumes touch only the agent that failed. In `crash`,

@@ -2,7 +2,7 @@
 
 Back to the [README](../README.md).
 
-`langgraph.json` registers each of the fifteen scenarios as its own graph, so you can watch the
+`langgraph.json` registers each of the sixteen scenarios as its own graph, so you can watch the
 planner fan out to three workers, see a worker fail, and follow the recovery round step by step:
 
 ```bash
@@ -33,4 +33,5 @@ and resuming it with `retry` gives `approve`, with `accept` gives `approve_degra
 `breaker` was added later and only checked by the tests, not in a live `langgraph dev`. Its
 breaker lives as long as the server, on the real clock: start it a few times to see it open,
 and wait out the 30 s cooldown for the probe (its backend never recovers there, so the probe
-fails and the breaker opens again). `flawed` was also added later and only checked by the tests.
+fails and the breaker opens again). `flawed` and `corrected` were also added later
+and only checked by the tests.

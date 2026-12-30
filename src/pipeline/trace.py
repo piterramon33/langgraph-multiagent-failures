@@ -16,6 +16,7 @@ COLORS = {
     "worker-3": "magenta",
     "fallback-worker": "bright_blue",
     "judge": "bold white",
+    "corrector": "bright_cyan",
     "runtime": "red",
     "operator": "bright_black",
 }

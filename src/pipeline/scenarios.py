@@ -1,4 +1,4 @@
-"""Fifteen failure scenarios, each a different answer to "what happens when one agent fails?"."""
+"""Sixteen failure scenarios, each a different answer to "what happens when one agent fails?"."""
 
 from __future__ import annotations
 
@@ -187,6 +187,17 @@ SCENARIOS: dict[str, Scenario] = {s.key: s for s in [
                "are printed above their text, and the verdict line points to them.",
         faults={"worker-3": Fault("flawed_output")},
     ),
+    Scenario(
+        key="corrected",
+        title="Approved with a wrong figure -> a corrector fixes it from the judge's notes",
+        story="Same section as in 'flawed', scored 7/10. This time a corrector gets the approved "
+              "sections that scored below 8, with the judge's notes, and rewrites them.",
+        lesson="The judge already said what is wrong, so one more call can fix it. But nobody reviews "
+               "the new text, so the report says it was rewritten and keeps the notes. And a fix must not "
+               "cost an answer that passed: if the corrector fails, the approved text stays.",
+        faults={"worker-3": Fault("flawed_output")},
+        resilience=Resilience(correct_below=8),
+    ),
 ]}
 
 
@@ -312,7 +323,8 @@ def run_series(sc: Scenario, llm: LLM, task: str = DEFAULT_TASK,
 
 
 def resume_run(thread_id: str, llm: LLM, checkpointer, answer: Optional[str] = None,
-               console: Optional[Console] = None, quiet: bool = False) -> Outcome:
+               console: Optional[Console] = None, quiet: bool = False,
+               correct_below: Optional[int] = None) -> Outcome:
     """Pick up a run that another process left stopped (crash) or paused (waiting for a person).
 
     Nothing of the first process survives except the checkpoint: the graph, the agents and the
@@ -322,6 +334,8 @@ def resume_run(thread_id: str, llm: LLM, checkpointer, answer: Optional[str] = N
     if key not in SCENARIOS:
         raise ValueError(f"'{thread_id}' is not a run id from this demo (expected <scenario>-<id>)")
     sc = SCENARIOS[key]
+    if correct_below is not None:
+        sc = replace(sc, resilience=replace(sc.resilience, correct_below=correct_below))
     faults = FaultInjector()
     tracer = Tracer(console=console, quiet=quiet)
     meter = UsageMeter()

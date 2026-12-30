@@ -502,3 +502,18 @@ the judge doubted was taken out of the base case.
 
 **Limits:** one correction per section, nine texts, one task, and one model that writes, corrects,
 checks and scores. Set 2's notes come from its second review, the one in which all three sections passed.
+
+**What v1.3 does with this.** The pipeline has an optional `corrector` (scenario 16,
+`--correct-below SCORE`, `Resilience.correct_below`) that rewrites only approved sections that scored
+below the limit and carry notes. It uses the same prompt that was measured here.
+
+- **Why 8:** in these texts, 5 of the 9 sections were approved with less than 8. They held 10 or 11 of
+  the 14 major problems, both wrong paybacks among them, and the corrections really fixed 8. Correcting
+  only those five costs about $0.085 per run instead of $0.15.
+- **That limit was picked on the same data that supports it,** so it needs new texts to be confirmed.
+  The step is off by default for that reason, and the v1.3 pipeline has not been run on Claude.
+- **Contradictions between sections can still appear.** Each correction sees the ones before it, but an
+  earlier section is not touched again when a later one changes. The set 2 case above would happen
+  the same way.
+- **Nobody reviews the new text.** The report says so and keeps the judge's notes, so the reader can
+  check whether each one was dealt with.

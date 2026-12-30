@@ -1,7 +1,7 @@
 # LangGraph multi-agent pipeline: what happens when one agent fails?
 
 A **planner** splits a task into three subtasks, **three workers** run them **in parallel**, and a
-**judge** reviews the output. The point of the repo is not the happy path. It runs fifteen
+**judge** reviews the output. The point of the repo is not the happy path. It runs sixteen
 scenarios that break one agent in different ways (a worker, the planner or the judge) and
 shows, with timestamps and call counts, what LangGraph does in each case and which defense
 fixes it.
@@ -34,7 +34,8 @@ redrawn by [`scripts/make_gif.py`](scripts/make_gif.py).*
 
 The compiled graph, as LangGraph draws it (`graph.get_graph().draw_mermaid()`). Dashed edges
 are conditional: `planner -.-> worker` is the `Send` fan-out, `judge -.-> fallback_worker` is the
-recovery round, and `human_review` is the pause for a person (scenario 13).
+recovery round, `human_review` is the pause for a person (scenario 13), and `corrector` is the
+optional last pass over approved sections (scenario 16, off by default).
 
 ```mermaid
 graph TD;
@@ -44,16 +45,22 @@ graph TD;
 	fallback_worker(fallback_worker)
 	judge(judge)
 	human_review(human_review)
+	corrector(corrector)
 	__end__([<p>__end__</p>]):::last
 	__start__ --> planner;
-	fallback_worker --> judge;
+	corrector -.-> __end__;
+	fallback_worker -.-> judge;
 	human_review -.-> __end__;
+	human_review -.-> corrector;
 	human_review -.-> fallback_worker;
 	judge -.-> __end__;
+	judge -.-> corrector;
 	judge -.-> fallback_worker;
 	judge -.-> human_review;
 	planner -.-> worker;
 	worker --> judge;
+	corrector -.-> corrector;
+	fallback_worker -.-> fallback_worker;
 	classDef default fill:#f2f0ff,line-height:1.2
 	classDef first fill-opacity:0
 	classDef last fill:#bfb6fc
@@ -66,7 +73,7 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
 pip install -e ".[dev]"
 
-python -m pipeline                          # all 15 scenarios, offline stub LLM
+python -m pipeline                          # all 16 scenarios, offline stub LLM
 python -m pipeline --scenario judge_down    # just one
 python -m pipeline --scenario degraded --report   # also print the final report
 python -m pipeline --scenario human --human accept  # answer the pause yourself
@@ -89,7 +96,7 @@ the fault injector, so the scenarios behave the same with either backend.
 
 To watch the runs step by step in LangGraph Studio, see [docs/studio.md](docs/studio.md).
 
-## The fifteen scenarios
+## The sixteen scenarios
 
 | # | Scenario | What breaks | What LangGraph does | Defense shown | Final verdict |
 |---|----------|-------------|---------------------|---------------|---------------|
@@ -108,6 +115,7 @@ To watch the runs step by step in LangGraph Studio, see [docs/studio.md](docs/st
 | 13 | `human` | 2 of 3 workers and the fallback's first try fail, so the judge would reject | without a person in the loop the run just ends with `reject` | `interrupt()` pauses the run in the checkpoint and asks a person: retry, accept or cancel; the answer resumes it with `Command(resume=...)` | approve (after `retry`) |
 | 14 | `breaker` | worker-2's backend is down for four runs in a row (every call fails) | each new run retries the dead backend 3 times from scratch | a circuit breaker shared across runs: after 2 failed runs it skips the call (straight to the fallback); after a 30 s cooldown one probe, with no retries, finds it back and closes it | approve |
 | 15 | `flawed` | worker-3 writes a good section with one wrong figure; the judge spots it but still scores it 7/10 | nothing - the section passed, so nothing is redone | the judge's notes on approved sections are printed in the report, above the text, and the verdict line points to them | approve, with notes |
+| 16 | `corrected` | same as 15 | the graph loops through a `corrector` node, one section at a time | the corrector rewrites approved sections that scored below 8, using the judge's notes; the report says nobody reviewed the new text, and if the corrector fails the approved text stays | approve, with notes, 1 corrected |
 
 ## What it looks like: the crash scenario
 
@@ -136,7 +144,7 @@ calls per agent: planner=1, worker-1=1, worker-2=2, worker-3=1, judge=1   wall t
 ```
 
 The other outputs (judge down, hung worker, pause for a person, resume after a restart, circuit
-breaker, summary of all fifteen) are in [docs/scenarios.md](docs/scenarios.md).
+breaker, summary of all sixteen) are in [docs/scenarios.md](docs/scenarios.md).
 
 ## What the runs on Claude showed
 
@@ -153,6 +161,9 @@ samples, one task, one model, and the judge is also Claude:
   which is enough to turn a 6 into a 5.
 - **The judge finds errors in sections it approves.** All 29 passing scores came with written
   criticism, and the report used to drop it. Since v1.2 the reader sees it (scenario 15).
+- **A last correction fixes most of those errors, at a price:** 10 or 11 of the 14 major ones, with
+  62% more text and a few new contradictions between sections. That is why the corrector (v1.3,
+  scenario 16) is off by default: turn it on with `--correct-below 8`.
 
 ## What to take away
 
@@ -212,6 +223,9 @@ samples, one task, one model, and the judge is also Claude:
 13. **A pass is not a clean bill of health.** A quality gate boils a review down to pass or fail,
     and the reasons are easy to lose on the way. If the judge wrote something down, show it to
     the reader, above all when the answer was approved (scenario 15).
+14. **An improvement must not put a good answer at risk.** The corrector works on text that already
+    passed, so any failure there keeps the approved text, and a rewrite that nobody reviewed is
+    labelled as such (scenario 16).
 
 ## Layout
 
@@ -222,9 +236,9 @@ src/pipeline/
   breaker.py    circuit breaker shared across runs (closed / open / half-open), injectable clock
   llm.py        StubLLM (offline), ClaudeLLM (Anthropic SDK, structured outputs), and the
                 model-free fallbacks: template_plan, rule_based_review
-  agents.py     planner, worker, judge, routing; one retry-then-fall-back rule; Resilience switches
+  agents.py     planner, worker, judge, corrector, routing; one retry-then-fall-back rule; Resilience switches
   graph.py      StateGraph wiring, Send fan-out, RetryPolicy on every node, InMemorySaver or SqliteSaver
-  scenarios.py  the fifteen scenarios and the runner (crash -> resume, pause -> answer, runs in a row)
+  scenarios.py  the sixteen scenarios and the runner (crash -> resume, pause -> answer, runs in a row)
   studio.py     one graph per scenario for LangGraph Studio / `langgraph dev`
   trace.py      timestamped event log
   usage.py      tokens and estimated cost per agent (list prices, fallback attempts priced per model)
@@ -249,7 +263,8 @@ scripts/eval_correct.py   has a worker fix what the judge criticised; results in
   scenario 3. With it, a planner or judge failure crashes the run too; the tests cover both.
 - With Claude, each scenario takes roughly 30-90 s and a handful of model calls; the judge is the
   slowest step. With the stub, the first thirteen run in about 22 s; `breaker` runs five times
-  in a row and adds about 10 s; `flawed` adds about 1 s.
+  in a row and adds about 10 s; `flawed` and `corrected`
+  add about 1-2 s each.
 - On Windows, clone to a short path (e.g. `C:\code\...`). Deep folders can exceed the 260-char
   path limit when pip unpacks native packages.
 - Tested with: Python 3.12 / 3.13, langgraph 1.2.25, langgraph-checkpoint 4.3.2,
