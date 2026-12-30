@@ -395,7 +395,8 @@ def make_nodes(d: Deps):
             return []
         return [s for s in state["subtasks"]
                 if s.id in v["flagged"] and v["scores"][s.id] < res.correct_below
-                and s.id not in v["corrected"] and s.id not in v["uncorrected"]]
+                # .get: a run paused by an older version lacks these keys
+                and s.id not in v.get("corrected", []) and s.id not in v.get("uncorrected", {})]
 
     def route_to_corrector(state: PipelineState):
         return "corrector" if to_correct(state) else END
@@ -442,9 +443,9 @@ def make_nodes(d: Deps):
                 crash(name, e)
                 raise
             trace(name, f"FAIL {e} -> keeping the approved text of '{st.id}', with its notes")
-            return finish({"uncorrected": {**v["uncorrected"], st.id: str(e)}})
+            return finish({"uncorrected": {**v.get("uncorrected", {}), st.id: str(e)}})
         trace(name, f"done '{st.id}' ({len(old['output'])} -> {len(output)} chars), not reviewed again")
-        return finish({"corrected": v["corrected"] + [st.id]},
+        return finish({"corrected": v.get("corrected", []) + [st.id]},
                       WorkerResult(**{**old, "worker": f"{old['worker']}, then {name}", "output": output}))
 
     # -- human review ----------------------------------------------------------
@@ -521,7 +522,9 @@ def build_report(state: PipelineState, results: dict, v: Verdict) -> str:
             lines += [f"## {s.title}  (by {r['worker']}, score {v['scores'].get(s.id)}/10)"]
             if s.id in v.get("flagged", []):  # .get: runs saved by an older version lack the key
                 done = ("corrected but not reviewed again. Notes on the earlier text"
-                        if s.id in v.get("corrected", []) else "not fixed")
+                        if s.id in v.get("corrected", []) else
+                        "not fixed (a correction was tried and failed)"
+                        if s.id in v.get("uncorrected", {}) else "not fixed")
                 lines += [f"> PASSED WITH NOTES, {done}: {' '.join(v['notes'][s.id].split())}", ""]
             lines += [r["output"], ""]
     return "\n".join(lines)

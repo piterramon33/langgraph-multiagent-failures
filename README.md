@@ -30,6 +30,7 @@ redrawn by [`scripts/make_gif.py`](scripts/make_gif.py).*
              END  approve_degraded / reject  <-- judge <+
 
  Every node: RetryPolicy for transient errors; once retries run out, the same fallback.
+ Optional, off by default: judge -> [corrector] -> END, for approved sections with a low score.
 ```
 
 The compiled graph, as LangGraph draws it (`graph.get_graph().draw_mermaid()`). Dashed edges

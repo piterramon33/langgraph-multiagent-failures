@@ -331,7 +331,8 @@ def test_a_failed_correction_keeps_the_approved_text(llm, kind, calls):
     v, report = out.state["verdict"], out.state["final_report"]
     assert not out.crashed and out.decision == "approve" and out.calls["corrector"] == calls
     assert v["corrected"] == [] and list(v["uncorrected"]) == ["plan"]
-    assert "pays back in 7.6 months" in report and "PASSED WITH NOTES, not fixed" in report
+    assert "pays back in 7.6 months" in report
+    assert "PASSED WITH NOTES, not fixed (a correction was tried and failed)" in report
 
 
 def test_a_run_stopped_before_the_corrector_resumes_with_it_switched_off(llm):
@@ -346,6 +347,54 @@ def test_a_run_stopped_before_the_corrector_resumes_with_it_switched_off(llm):
     assert on.get_state(cfg).next == ("corrector",)
     state = off.invoke(None, cfg)
     assert state["verdict"]["corrected"] == [] and "PASSED WITH NOTES, not fixed" in state["final_report"]
+
+
+def test_claude_correct_sends_the_section_with_its_notes(monkeypatch):
+    """The real SDK over real HTTP, against a local server that answers like the API."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from pipeline.faults import PermanentAgentError
+    from pipeline.llm import CORRECT_SYSTEM, ClaudeLLM
+    from pipeline.state import SubTask
+
+    sent, stops = [], ["end_turn", "max_tokens"]
+
+    class Api(BaseHTTPRequestHandler):
+        def do_POST(self):
+            sent.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            body = json.dumps({
+                "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": " fixed text\n"}], "stop_reason": stops.pop(0),
+                "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 5}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Api)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+    try:
+        args = ("the task", SubTask(id="plan", title="Plan", instructions="Write the plan."),
+                "old text", "the figure is wrong", [{"title": "Risks", "output": "risk text"}])
+        assert ClaudeLLM().correct(*args, timeout=30) == "fixed text"
+        with pytest.raises(PermanentAgentError, match="cut off"):  # half a section must not replace a whole one
+            ClaudeLLM().correct(*args)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert sent[0]["system"] == CORRECT_SYSTEM and sent[0]["output_config"] == {"effort": "low"}
+    prompt = sent[0]["messages"][0]["content"]
+    for part in ("the task", "Write the plan.", '<section title="Risks">\nrisk text',
+                 "<your_section>\nold text", "<reviewer_notes>\nthe figure is wrong"):
+        assert part in prompt
 
 
 def test_a_hung_corrector_meets_the_deadline(llm):
