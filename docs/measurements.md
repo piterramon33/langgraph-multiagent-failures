@@ -16,6 +16,7 @@ What the pipeline did with real model calls. Back to the
 - [Does the judge change its mind about the same text?](#does-the-judge-change-its-mind-about-the-same-text)
 - [v1.2: what the judge finds in sections it approves](#v12-what-the-judge-finds-in-sections-it-approves)
 - [Would a last correction pass fix what the judge found?](#would-a-last-correction-pass-fix-what-the-judge-found)
+- [v1.3: the whole pipeline on three new tasks](#v13-the-whole-pipeline-on-three-new-tasks)
 
 ## Claude (`claude-opus-5-5`) on the recover scenario
 
@@ -509,11 +510,62 @@ below the limit and carry notes. It uses the same prompt that was measured here.
 
 - **Why 8:** in these texts, 5 of the 9 sections were approved with less than 8. They held 10 or 11 of
   the 14 major problems, both wrong paybacks among them, and the corrections really fixed 8. Correcting
-  only those five costs about $0.085 per run instead of $0.15.
-- **That limit was picked on the same data that supports it,** so it needs new texts to be confirmed.
-  The step is off by default for that reason, and the v1.3 pipeline has not been run on Claude.
+  only those five would cost about $0.085 per run instead of $0.15.
+- **That limit was picked on the same data that supports it,** so it was tried on new texts:
+  [the next section](#v13-the-whole-pipeline-on-three-new-tasks). There it saved much less.
 - **Contradictions between sections can still appear.** Each correction sees the ones before it, but an
   earlier section is not touched again when a later one changes. The set 2 case above would happen
   the same way.
 - **Nobody reviews the new text.** The report says so and keeps the judge's notes, so the reader can
   check whether each one was dealt with.
+
+## v1.3: the whole pipeline on three new tasks
+
+The measurement above corrected saved texts, all for one task.
+[`scripts/eval_corrector.py`](../scripts/eval_corrector.py) runs the full graph with
+`correct_below=8` on three tasks it was not tuned on, one run each. Then Claude compares every
+section before and after with the judge's notes (`eval/corrector.jsonl`, $1.36 recorded).
+
+| task | judge's scores | rewritten | words in rewritten sections |
+|---|---|---|---|
+| second bakery location, EUR 120,000 | 6 / 7 / 6 | 3 of 3 | 910 -> 1,456 |
+| four-day week at a 200-person accounting firm | 7 / 8 / 6 | 2 of 3 | 636 -> 949 |
+| text-message reminders at a 12-doctor clinic | 7 / 7 / 7 | 3 of 3 | 869 -> 1,585 |
+
+All three runs ended in `approve` and no correction failed. In the clinic run two workers never
+answered, so the fallback worker wrote their sections and the corrector worked on those.
+
+**It fixes the errors that matter, again:**
+
+| problems in the notes | really fixed | only a caveat added | not fixed |
+|---|---|---|---|
+| major, in the 8 rewritten sections: 14 | 14 | 0 | 0 |
+| smaller, in the 8 rewritten sections: 25 | 18 | 7 | 0 |
+| smaller, in the section left alone: 4 | 0 | 0 | 4 |
+
+This is one check per run. The budget allowed a second one only for the bakery, and it counted one
+of the 6 major problems there as caveated, not fixed. The main figures were redone by hand and add
+up: first-year revenue went from 446,000 to the correct 430,000, and the clinic's return went from
+230% to 185% once the savings start with the rollout and staff time is counted.
+
+**It still leaves small contradictions,** because earlier sections are not touched again:
+
+- Clinic: section 1 quotes the consent wording that section 2 then changed (found by the check).
+- Clinic: section 2 adds phone calls to ask for consent. Section 3, corrected later, leaves those
+  hours out of its budget (found by the check).
+- Accounting firm: section 3 now pays non-exempt staff for extra days instead of banking them.
+  Section 1 still says extra days are banked, with no exception. The check missed this one.
+
+**The limit of 8 hardly filters.** It rewrote 8 of 9 sections, against 5 of 9 in the texts it was
+picked from. The section it left alone had no major problem, which agrees with the limit, but it is
+one section. A limit of 7 would have rewritten 3 sections and left 7 of the 14 major problems.
+
+**It costs more than estimated:** $0.054 per correction and $0.14 per run, not $0.085, on top of
+$0.17 for the rest of the run. The rewritten sections grew by 65%.
+
+So the corrector stays off by default. It is worth turning on when a wrong figure costs more than a
+longer and dearer report.
+
+**Limits:** three runs, one per task, and the same model writes, judges, corrects and checks. The
+first check was cut by the network, and a request cut halfway may be billed without being recorded,
+so the real cost can be a little higher.

@@ -150,7 +150,7 @@ breaker, summary of all sixteen) are in [docs/scenarios.md](docs/scenarios.md).
 ## What the runs on Claude showed
 
 The full numbers, tables and limits are in [docs/measurements.md](docs/measurements.md). Small
-samples, one task, one model, and the judge is also Claude:
+samples, one model, one task (four for the corrector), and the judge is also Claude:
 
 - **The fallback writes as well as the original worker:** 7.1 against 6.8 out of 10, over 10 + 10
   runs. The loss showed up elsewhere: rewriting two sections in one round left one below the bar
@@ -162,9 +162,11 @@ samples, one task, one model, and the judge is also Claude:
   which is enough to turn a 6 into a 5.
 - **The judge finds errors in sections it approves.** All 29 passing scores came with written
   criticism, and the report used to drop it. Since v1.2 the reader sees it (scenario 15).
-- **A last correction fixes most of those errors, at a price:** 10 or 11 of the 14 major ones, with
-  62% more text and a few new contradictions between sections. That is why the corrector (v1.3,
-  scenario 16) is off by default: turn it on with `--correct-below 8`.
+- **A last correction fixes most of those errors, at a price:** 10 or 11 of the 14 major ones in
+  the first test, and all 14 in full runs on three new tasks. The corrected sections grew by more
+  than 60%, a run costs $0.14 more on top of $0.17, and small contradictions between sections
+  remain. That is why the corrector (v1.3, scenario 16) is off by default: turn it on with
+  `--correct-below 8`.
 
 ## What to take away
 
@@ -253,6 +255,7 @@ scripts/make_gif.py  redraws docs/demo.gif from a real run (needs Pillow: pip in
 scripts/eval_fallback.py  repeats happy and recover on one fixed plan; results in docs/eval/
 scripts/eval_judge.py     has the judge score the same texts repeatedly; results in docs/eval/
 scripts/eval_correct.py   has a worker fix what the judge criticised; results in docs/eval/
+scripts/eval_corrector.py runs the whole graph with the corrector on three new tasks; results in docs/eval/
 ```
 
 ## Notes
