@@ -532,8 +532,9 @@ section before and after with the judge's notes (`eval/corrector.jsonl`, $1.36 r
 | four-day week at a 200-person accounting firm | 7 / 8 / 6 | 2 of 3 | 636 -> 949 |
 | text-message reminders at a 12-doctor clinic | 7 / 7 / 7 | 3 of 3 | 869 -> 1,585 |
 
-All three runs ended in `approve` and no correction failed. In the clinic run two workers never
-answered, so the fallback worker wrote their sections and the corrector worked on those.
+All three runs ended in `approve` and no correction failed. The clinic run also hit a real network
+outage: two workers lost the connection three times in a row, so the fallback worker wrote their
+sections (after two failed attempts of its own) and the corrector worked on those.
 
 **It fixes the errors that matter, again:**
 
@@ -543,8 +544,9 @@ answered, so the fallback worker wrote their sections and the corrector worked o
 | smaller, in the 8 rewritten sections: 25 | 18 | 7 | 0 |
 | smaller, in the section left alone: 4 | 0 | 0 | 4 |
 
-This is one check per run. The budget allowed a second one only for the bakery, and it counted one
-of the 6 major problems there as caveated, not fixed. The main figures were redone by hand and add
+This is one check per run. The budget allowed a second one only for the bakery. Both agree on what
+was fixed and what only got a caveat, but not on what is major: the second also calls major the
+costs held flat in years 2-3, which got a caveat. So "14 of 14" depends on one check's labels. The main figures were redone by hand and add
 up: first-year revenue went from 446,000 to the correct 430,000, and the clinic's return went from
 230% to 185% once the savings start with the rollout and staff time is counted.
 
@@ -567,5 +569,5 @@ So the corrector stays off by default. It is worth turning on when a wrong figur
 longer and dearer report.
 
 **Limits:** three runs, one per task, and the same model writes, judges, corrects and checks. The
-first check was cut by the network, and a request cut halfway may be billed without being recorded,
-so the real cost can be a little higher.
+network cut several requests, and one cut halfway may be billed without being recorded, so the real
+cost can be higher than $1.36.

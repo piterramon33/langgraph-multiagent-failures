@@ -163,7 +163,7 @@ samples, one model, one task (four for the corrector), and the judge is also Cla
 - **The judge finds errors in sections it approves.** All 29 passing scores came with written
   criticism, and the report used to drop it. Since v1.2 the reader sees it (scenario 15).
 - **A last correction fixes most of those errors, at a price:** 10 or 11 of the 14 major ones in
-  the first test, and all 14 in full runs on three new tasks. The corrected sections grew by more
+  the first test, and all 14 that one check found in full runs on three new tasks. The corrected sections grew by more
   than 60%, a run costs $0.14 more on top of $0.17, and small contradictions between sections
   remain. That is why the corrector (v1.3, scenario 16) is off by default: turn it on with
   `--correct-below 8`.
